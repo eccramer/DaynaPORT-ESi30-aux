@@ -150,6 +150,4 @@ $(MODULE_NAME).o: $(OBJS)
 		chgrp bin $(@)
 		rm -f /tmp/$(MODULE_NAME)_driver_tmp
 
-ifeq (,$(findstring clean,$(MAKECMDGOALS)))
-Include Makefile.Deps
-endif
+# (dependency generation not supported under A/UX make)
