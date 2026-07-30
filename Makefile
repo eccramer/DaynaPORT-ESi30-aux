@@ -31,7 +31,7 @@ MODULE_NAME=	dn
 # To determine your card's board ID, run TattleTech or inspect the
 # declaration ROM at slot_base + 0xFFFFFC under A/UX.
 #
-BOARD_ID=	0000
+BOARD_ID=	0890
 BOARD_VERNUM=	0000
 
 EXTRA_CFLAGS=	-DAPPLETALK -DVERSION="\"$(VERSION)\""
