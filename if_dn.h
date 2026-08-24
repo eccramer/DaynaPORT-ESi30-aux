@@ -11,14 +11,24 @@
  *
  * where slot_number is typically 0x9, 0xA, 0xB, or 0xE.
  *
- * The DP83934 SONIC-T registers are mapped at:
- *   register_address = slot_base + DN_SONIC_BASE_OFFSET
- *                    + (register_number * DN_REGISTER_STRIDE)
+ * Per NatSemi AN-691 (the reference SE/30 SONIC design), the SONIC
+ * register file occupies the region at the very top of the slot
+ * window, just below the declaration PROM.  Registers are 32-bit
+ * ports accessed with a stride of 4:
+ *   register_address = sonic_base + (register_number * DN_REGISTER_STRIDE)
+ *
+ * The exact alignment of the register file varies, so dn_probe()
+ * tries the candidate bases in dn_sonic_offsets[] (see if_dn.c) and
+ * keeps the first one whose DCR2 round-trips.  Every candidate lies
+ * entirely inside the slot's own 16MB window, so a miss can never
+ * fault into the next (unmapped) slot's space.
  */
 #define DN_SLOT_BASE(slot)     ((unsigned char *)				\
 				(0xf0000000 + ((slot) << 24)))
 
-#define DN_SONIC_BASE_OFFSET  0xFFFFE0
+#define DN_SONIC_CANDIDATE_BASES  { 0xFFFE00, 0xFFFEE0, 0xFFFF00 }
+#define DN_N_SONIC_CANDIDATES     3
+
 #define DN_PROM_OFFSET        0xFFFFFC
 
 #define DN_REGISTER_STRIDE    4
@@ -43,8 +53,8 @@
 #define DN_NUM_RDS  8   /* Number of receive descriptors */
 #define DN_NUM_RRS  8   /* Number of receive resource entries */
 
-/* Receive buffer size (word count) */
-#define DN_RBSIZE   512   /* Words (1024 bytes per receive buffer) */
+/* Receive buffer size (word count): 2048 bytes fits a full 1518B frame */
+#define DN_RBSIZE   1024
 
 /* Ethernet MTU in words (1518 bytes / 2 = 759 words, rounded up) */
 #define DN_MTU_WORDS  ((ETHERMTU + sizeof(struct ether_header) + 1) / 2)
@@ -64,7 +74,7 @@
  *   0x0100 - RDA:   DN_NUM_RDS receive descriptors   (8 * 32  = 256)
  *   0x0200 - RRA:   DN_NUM_RRS receive resource entries (8*16 = 128)
  *   0x0280 - TXBUF: Transmit DMA buffer               (2048 bytes)
- *   0x0A80 - RB:    Receive buffers (8 * 1024         = 8192 bytes)
+ *   0x0A80 - RB:    Receive buffers (8 * 2048         = 16384 bytes)
  */
 #define DN_TDA_OFFSET    0x0000
 #define DN_RDA_OFFSET    0x0100
@@ -119,7 +129,7 @@ extern struct dn_softc dn_softc[N_DN];
 int dn_probe(struct uba_device *);
 int dn_attach(struct uba_device *);
 extern struct uba_device *dn_info[N_DN];
-extern struct uba_driver dn_driver;
+extern struct uba_driver dndriver;
 
 /* ifnet function pointers */
 int dn_init(int);

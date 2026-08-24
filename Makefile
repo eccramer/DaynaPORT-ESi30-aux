@@ -31,7 +31,7 @@ MODULE_NAME=	dn
 # To determine your card's board ID, run TattleTech or inspect the
 # declaration ROM at slot_base + 0xFFFFFC under A/UX.
 #
-BOARD_ID=	0890
+BOARD_ID=	890
 BOARD_VERNUM=	0000
 
 EXTRA_CFLAGS=	-DAPPLETALK -DVERSION="\"$(VERSION)\""
@@ -39,7 +39,6 @@ EXTRA_CFLAGS=	-DAPPLETALK -DVERSION="\"$(VERSION)\""
 INC=		/usr/include
 INCDIRS=	-I. -I$(INC)
 
-ZFLAGS=		-Zn -F
 LDFLAGS=	-N -r
 LDSCRIPT=	/usr/lib/unshared.ld
 
@@ -48,13 +47,16 @@ DEFINES=	-DKERNEL -Uvax -Usun -Dm68k -Dmc68020 -Dmc68881 -DINET \
 		-DAUTOCONFIG -DSCREEN -DSLOTS -DPASS_MAJOR -DPOSIX -DSIG43 \
 		$(EXTRA_CFLAGS)
 
-CFLAGS=		-A 2 $(DEFINES) $(INCDIRS) $(ZFLAGS)
+# GCC 2.7.2 - note: the native cc flags (-A 2, -Zn, -F) are NOT
+# understood by GCC.  Drivers are normally not compiled with -O; -m68030
+# targets the SE/30 CPU.
+CFLAGS=		-O -m68030 $(DEFINES) $(INCDIRS)
 
 AR=		/bin/ar
 AS=		/bin/as
 AUTOCONFIG=	/etc/autoconfig
-CC=		/bin/cc
-CPP=		/lib/cpp
+CC=		/usr/local/Gnu/bin/gcc
+CPP=		/usr/local/Gnu/lib/gcc-lib/m68k-aux/2.7.2/cpp
 KCONFIG=	/etc/kconfig
 LD=		/bin/ld
 MKDIR=		/bin/mkdir
@@ -75,7 +77,7 @@ install:	.FAKE all \
 
 conf:		.FAKE install install_scripts autoconfig
 
-uninstall:	.FAKE unconf
+uninstall:	.FAKE deconf
 unconf:		.FAKE uninstall_scripts autoconfig
 
 install_scripts: .FAKE

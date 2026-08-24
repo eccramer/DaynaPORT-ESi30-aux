@@ -13,9 +13,11 @@
  *
  * Hardware Interface (SE/30 PDS):
  *   The SE/30 PDS slot exposes the 68030 bus directly.  The SONIC-T
- *   is memory-mapped at slot_base + DN_SONIC_BASE_OFFSET.  Registers
- *   are accessed as 16-bit values at 32-bit-aligned addresses.
- *   The SONIC operates as a 32-bit bus master DMA engine.
+ *   register file is mapped at the top of the slot's 16MB window,
+ *   just below the declaration PROM (NatSemi AN-691).  Registers
+ *   are accessed as 16-bit values at 32-bit-aligned addresses
+ *   (stride 4).  The exact base alignment is autodetected in
+ *   dn_probe().  The SONIC operates as a 32-bit bus master DMA.
  *
  * References:
  *   - DP83934 (SONIC-T) Datasheet
@@ -69,13 +71,34 @@
 extern struct ifnet loif;
 extern struct protosw ensw[];
 
+/*
+ * Kernel-provided hardware configuration data, created by autoconfig
+ * from the master file's "anvs" line (the "a" flag).  dncnt is the
+ * number of cards found and dnaddr[] holds each card's slot number.
+ * These must be declared extern, never defined here.
+ */
+extern int dncnt;
+extern int dnaddr[];
+
 int dn_units[16];
 struct dn_softc dn_softc[N_DN];
 struct uba_device *dn_info[N_DN];
-struct uba_driver dn_driver = { dn_probe, dn_attach, NULL, dn_info };
+struct uba_driver dndriver = { dn_probe, dn_attach, NULL, dn_info };
 
-int dn_cnt = 1;
-int dn_addr[] = { 0x9 };
+/*
+ * DMA descriptor/buffer area in kernel memory.
+ *
+ * A/UX maps kernel RAM 1:1 (virtual == physical), so the virtual
+ * address of this buffer is also the physical address to hand to the
+ * SONIC (which DMA-masters this memory directly).  The SONIC needs
+ * descriptor fields and the receive buffer area long-word aligned in
+ * 32-bit mode; align the base to 32 bytes to be safe.
+ */
+static unsigned long
+    dn_desc_mem[(DN_DESC_SIZE + sizeof(unsigned long) - 1) /
+		sizeof(unsigned long) + 8];
+#define DN_DESC_BASE	((unsigned char *)(((unsigned int)dn_desc_mem + 31) & \
+			 ~(unsigned int)31))
 
 INTERNAL void dn_init_card(struct dn_softc *);
 INTERNAL void dn_update_multicast(struct dn_softc *);
@@ -91,45 +114,67 @@ int
 dn_probe(ui)
 	struct uba_device *ui;
 {
+	static int sonic_offsets[] = DN_SONIC_CANDIDATE_BASES;
 	struct dn_softc *sc = &dn_softc[ui->ui_unit];
 	unsigned char *slot_base, *sonic_base;
-	unsigned short rev, test;
+	unsigned short rev;
+	int i;
 
-	if (ui->ui_unit >= dn_cnt || ui->ui_unit >= N_DN)
+	if (ui->ui_unit >= dncnt || ui->ui_unit >= N_DN)
 		return 0;
 
-	slot_base = DN_SLOT_BASE(dn_addr[ui->ui_unit]);
-	if (iocheck(slot_base) == 0)
+	slot_base = DN_SLOT_BASE(dnaddr[ui->ui_unit]);
+	printf("dn%d: probing slot %x at %x\n",
+	       ui->ui_unit, dnaddr[ui->ui_unit],
+	       (unsigned int)slot_base);
+	if (iocheck(slot_base) == 0) {
+		printf("dn%d: iocheck() reports nothing at %x\n",
+		       ui->ui_unit, (unsigned int)slot_base);
 		return 0;
+	}
 
-	sonic_base = slot_base + DN_SONIC_BASE_OFFSET;
 	sc->base = slot_base;
-	sc->sonic = sonic_base;
-	sc->slot = dn_addr[ui->ui_unit];
+	sc->slot = dnaddr[ui->ui_unit];
 	sc->unit = ui->ui_unit;
+	sc->sonic = NULL;
 
-	rev = DN_READ_REG(sonic_base, SONIC_REG_SR);
-	if (rev == 0 || rev == 0xFFFF) {
+	/*
+	 * Locate the SONIC register file.  It lives at the top of the
+	 * slot window just below the PROM, but its exact alignment
+	 * varies.  Identification uses READ-ONLY accesses of the
+	 * Silicon Revision register, whose value is fixed by the chip
+	 * family (DP83934: 0x0100/0x0101, DP83932: 0x0004/0x0006).
+	 * Every candidate lies inside this slot's own 16MB window, so
+	 * a wrong guess fails cleanly instead of bus-erroring into
+	 * the next slot.
+	 */
+	sonic_base = NULL;
+	for (i = 0; i < DN_N_SONIC_CANDIDATES; i++) {
+		sonic_base = slot_base + sonic_offsets[i];
+		rev = DN_READ_REG(sonic_base, SONIC_REG_SR);
+		printf("dn%d: probe SR at %x -> %04x\n",
+		       ui->ui_unit,
+		       (unsigned int)(sonic_base - slot_base), rev);
+		if (rev == 0x0100 || rev == 0x0101 ||
+		    rev == 0x0004 || rev == 0x0006)
+			break;
+		sonic_base = NULL;
+	}
+	if (sonic_base == NULL) {
+		printf("dn%d: no SONIC found in slot %x\n",
+		       ui->ui_unit, sc->slot);
 		sc->base = NULL;
-		sc->sonic = NULL;
 		return 0;
 	}
-
-	test = 0xA500;
-	DN_WRITE_REG(sonic_base, SONIC_REG_DCR2, test);
-	if (DN_READ_REG(sonic_base, SONIC_REG_DCR2) != test) {
-		sc->base = NULL;
-		sc->sonic = NULL;
-		return 0;
-	}
-	DN_WRITE_REG(sonic_base, SONIC_REG_DCR2, 0);
+	sc->sonic = sonic_base;
 
 	/* Apply software reset */
 	DN_WRITE_REG(sonic_base, SONIC_REG_CR, CR_RST);
 	DN_WRITE_REG(sonic_base, SONIC_REG_CR, 0);
 
-	printf("dn%d: DaynaPORT E/Si30 in slot %x (rev %d)\n",
-	       ui->ui_unit, sc->slot, rev);
+	printf("dn%d: DaynaPORT E/Si30 in slot %x (SONIC at %x, rev %d)\n",
+	       ui->ui_unit, sc->slot,
+	       (unsigned int)(sonic_base - slot_base), rev);
 	dn_units[sc->slot] = ui->ui_unit;
 	return 1;
 }
@@ -156,7 +201,12 @@ dn_attach(ui)
 
 	ensw[0].pr_output = ren_output;
 
-	bzero(sc, sizeof(struct dn_softc));
+	/*
+	 * NOTE: do NOT bzero(sc, ...) here.  ifp points inside sc and
+	 * has just been linked into the global ifnet list -- wiping
+	 * the softc after if_attach() destroys the registration and
+	 * leaves dn0 invisible to ifconfig.
+	 */
 	return 0;
 }
 
@@ -177,13 +227,8 @@ dn_init(unit)
 	s = splimp();
 
 	if (sc->desc_base == NULL) {
-		sc->desc_base = (unsigned char *)kmem_alloc_wait(DN_DESC_SIZE);
-		if (sc->desc_base == NULL) {
-			printf("dn%d: can't allocate descriptor memory\n", unit);
-			splx(s);
-			return -1;
-		}
-		sc->desc_base_phys = kvtop(sc->desc_base);
+		sc->desc_base = DN_DESC_BASE;
+		sc->desc_base_phys = (unsigned int)sc->desc_base;
 	}
 	bzero(sc->desc_base, DN_DESC_SIZE);
 
