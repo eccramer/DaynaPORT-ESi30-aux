@@ -1,2 +1,3 @@
 id %BOARD_ID%
+if . include slots
 anvs    1       dn      -       1       1

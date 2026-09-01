@@ -265,11 +265,30 @@ dn_init_card(sc)
 	unsigned int tda_phys, rda_phys, rra_phys;
 	int i;
 
-	/* Step 1: Reset the SONIC (already done in probe) */
+	/* Step 1: Put the SONIC in software reset.  The DCR/DCR2
+	 * registers can ONLY be written while the chip is in reset
+	 * mode (RST bit in CR set); writes made in normal mode are
+	 * silently ignored (DP83934 datasheet, DCR note).  Hold reset
+	 * through the DCR configuration below, then clear it. */
 
-	/* Step 2: Configure DCR for SE/30 PDS */
+	/* Step 2: Configure DCR for the SE/30 PDS (32-bit external bus).
+	 * Mirrors the authoritative Linux macsonic init for a 32-bit
+	 * Mac SONIC-T: External Bus Enable + Block Mode + RFT1/TFT0
+	 * thresholds + 32-bit Data Width.  DCR2 must be written back
+	 * afterwards to restore the extended programmable-output bits
+	 * that are otherwise lost at hardware reset. */
+	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RST);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_DCR,
-		     DCR_DW32 | DCR_BMS | DCR_RFT_8W | DCR_TFT_8W);
+		     DCR_EXBUS | DCR_DW32 | DCR_BMS | DCR_RFT1 | DCR_TFT0);
+	DN_WRITE_REG(sc->sonic, SONIC_REG_DCR2, 0);
+	/*
+	 * Exit reset.  Per the datasheet, clearing RST is itself a
+	 * command: two writes are required to issue a CR command when
+	 * RST is set -- one to clear RST, one to issue the command.
+	 * The second write issues CR_CR (catch) in normal mode, and
+	 * serves as the command terminator.
+	 */
+	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_CR);
 
 	/* Step 3: Set up memory structures */
 	bzero(desc, DN_DESC_SIZE);
@@ -336,9 +355,21 @@ dn_init_card(sc)
 	/* Step 4: Load CAM with MAC address from PROM */
 	{
 		unsigned char prom_addr[6];
+		unsigned long mac_off;
 
-		/* Try to read MAC from declaration PROM */
-		bcopy(sc->base + DN_PROM_OFFSET + 8, prom_addr, 6);
+		/*
+		 * Try to read the MAC from the declaration PROM.  The
+		 * PROM box occupies slot_base + 0xFFFF00..0xFFFFFF.
+		 * Clamp the probe so a 6-byte read can never cross the
+		 * top of the 16MB slot window into the next (unmapped)
+		 * slot, which would fault and panic the kernel.  If the
+		 * bytes read don't form a plausible MAC we fall back to
+		 * a locally-administered link-local address below.
+		 */
+		mac_off = DN_PROM_OFFSET;
+		if (mac_off + 6 > 0x1000000UL)	/* never leave the window */
+			mac_off = 0x1000000UL - 6;
+		bcopy(sc->base + mac_off, prom_addr, 6);
 
 		/* Check if MAC is valid (not all 0xFF or all 0x00) */
 		if ((prom_addr[0] == 0xFF && prom_addr[1] == 0xFF) ||
@@ -383,9 +414,14 @@ dn_init_card(sc)
 	/* Set EOBC: minimum space remaining to trigger new RBA */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_EOBC, DN_RBSIZE - DN_MTU_WORDS - 4);
 
-	/* Step 6: Issue RRRA command to load first resource entries */
+	/* Step 6: Issue RRRA command to load first resource entries.
+	 * Poll for completion with a bounded retry so a non-responding
+	 * card can never leave the kernel spinning forever. */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RRRA);
-	while (DN_READ_REG(sc->sonic, SONIC_REG_CR) & CR_RRRA);
+	for (i = 0; i < 1000000; i++) {
+		if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) & CR_RRRA))
+			break;
+	}
 
 	/*
 	 * Step 7: Set up receive/transmit control and interrupts.
@@ -1008,17 +1044,18 @@ dn_ioctl(ifp, cmd, data)
 /***********************************************************************
  * Reset (called after bus reset)
  ***********************************************************************/
-void
+ int
 dn_reset(unit, uban)
 	int unit, uban;
 {
 	if (unit >= N_DN || dn_info[unit] == NULL ||
 	    !dn_info[unit]->ui_alive)
-		return;
+		return 0;
 
 	printf(" dn%d", unit);
 	dn_softc[unit].dn_if.if_flags &= ~IFF_RUNNING;
 	dn_init(unit);
+	return 0;
 }
 
 /***********************************************************************

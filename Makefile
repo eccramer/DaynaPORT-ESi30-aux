@@ -55,7 +55,7 @@ CFLAGS=		-O -m68030 $(DEFINES) $(INCDIRS)
 AR=		/bin/ar
 AS=		/bin/as
 AUTOCONFIG=	/etc/autoconfig
-CC=		/usr/local/Gnu/bin/gcc
+CC=		/usr/local/Gnu/gcc
 CPP=		/usr/local/Gnu/lib/gcc-lib/m68k-aux/2.7.2/cpp
 KCONFIG=	/etc/kconfig
 LD=		/bin/ld
@@ -73,7 +73,10 @@ all:		.FAKE $(MODULE_NAME).o
 install:	.FAKE all \
 		/etc/install.d/boot.d/$(MODULE_NAME)     \
 		/etc/install.d/startup.d/$(MODULE_NAME)  \
-		/etc/install.d/master.d/$(MODULE_NAME)
+		/etc/install.d/master.d/$(MODULE_NAME)   \
+		/etc/boot.d/$(MODULE_NAME)               \
+		/etc/startup.d/$(MODULE_NAME)            \
+		/etc/master.d/$(MODULE_NAME)
 
 conf:		.FAKE install install_scripts autoconfig
 
@@ -87,6 +90,9 @@ uninstall_scripts: .FAKE
 		if [ -f /etc/boot.d/$(MODULE_NAME) ]; then \
 		  $(NEWUNIX) no$(MODULE_NAME); \
 		fi
+		rm -f /etc/boot.d/$(MODULE_NAME)
+		rm -f /etc/startup.d/$(MODULE_NAME)
+		rm -f /etc/master.d/$(MODULE_NAME)
 		rm -f /etc/install.d/boot.d/$(MODULE_NAME)
 		rm -f /etc/install.d/startup.d/$(MODULE_NAME)
 		rm -f /etc/install.d/master.d/$(MODULE_NAME)
@@ -133,6 +139,28 @@ $(MODULE_NAME).o: $(OBJS)
 /etc/install.d/boot.d/$(MODULE_NAME): $(MODULE_NAME).o
 		cp $(?) $(@)
 		chmod 0640 $(@)
+		chown bin $(@)
+		chgrp bin $(@)
+
+# Commit the staged driver files into the LIVE trees that autoconfig and
+# newunix actually read (/etc/boot.d, /etc/master.d, /etc/startup.d).
+# Without this propagation autoconfig never sees the module and silently
+# omits it from the new /unix.
+/etc/boot.d/$(MODULE_NAME): /etc/install.d/boot.d/$(MODULE_NAME)
+		cp $(?) $(@)
+		chmod 0640 $(@)
+		chown bin $(@)
+		chgrp bin $(@)
+
+/etc/startup.d/$(MODULE_NAME): /etc/install.d/startup.d/$(MODULE_NAME)
+		cp $(?) $(@)
+		chmod 0750 $(@)
+		chown bin $(@)
+		chgrp bin $(@)
+
+/etc/master.d/$(MODULE_NAME): /etc/install.d/master.d/$(MODULE_NAME)
+		cp $(?) $(@)
+		chmod 0644 $(@)
 		chown bin $(@)
 		chgrp bin $(@)
 

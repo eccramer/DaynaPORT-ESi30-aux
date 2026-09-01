@@ -11,39 +11,47 @@
  *
  * where slot_number is typically 0x9, 0xA, 0xB, or 0xE.
  *
- * Per NatSemi AN-691 (the reference SE/30 SONIC design), the SONIC
- * register file occupies the region at the very top of the slot
- * window, just below the declaration PROM.  Registers are 32-bit
- * ports accessed with a stride of 4:
+ * The Dayna card's SONIC (DP83934-T) register file is mapped at a
+ * fixed offset INSIDE the slot window: this card places it at
+ * +0x800, NOT at AN-0691's +0xFFFFE0 (which is only the PROM box).
+ * Registers are 32-bit ports accessed with a stride of 4:
  *   register_address = sonic_base + (register_number * DN_REGISTER_STRIDE)
  *
- * The exact alignment of the register file varies, so dn_probe()
- * tries the candidate bases in dn_sonic_offsets[] (see if_dn.c) and
- * keeps the first one whose DCR2 round-trips.  Every candidate lies
- * entirely inside the slot's own 16MB window, so a miss can never
- * fault into the next (unmapped) slot's space.
+ * CRITICAL ACCESS-WIDTH FACT: on this card ONLY 32-bit accesses reach
+ * the SONIC.  A 16-bit access (the classic driver approach) is not
+ * decoded and returns garbage (here 0x0285) instead of register data.
+ * Consequently DN_READ_REG/DN_WRITE_REG operate on 32-bit words at
+ * base + reg*4 and use the low halfword, where the 16-bit register
+ * value lives (upper halfword is tri-stated / floating).
+ *
+ * dn_probe() tries the candidate bases in dn_sonic_offsets[] (if_dn.c)
+ * and keeps the first whose Silicon Revision register (0x0101 for the
+ * DP83934) matches.  The candidates lie entirely inside the slot's
+ * own 16MB window, so a miss fails cleanly instead of faulting into
+ * the next (unmapped) slot's space.
  */
 #define DN_SLOT_BASE(slot)     ((unsigned char *)				\
 				(0xf0000000 + ((slot) << 24)))
 
-#define DN_SONIC_CANDIDATE_BASES  { 0xFFFE00, 0xFFFEE0, 0xFFFF00 }
-#define DN_N_SONIC_CANDIDATES     3
+#define DN_SONIC_CANDIDATE_BASES  { 0x800 }
+#define DN_N_SONIC_CANDIDATES     1
 
 #define DN_PROM_OFFSET        0xFFFFFC
 
 #define DN_REGISTER_STRIDE    4
 
-/* Convenience macro to compute the address of a SONIC register */
+/* Convenience macro to compute the address of a SONIC register.
+ * Registers are 32-bit ports; the 16-bit value sits in the low half. */
 #define DN_REG_ADDR(base, reg)						\
-	((volatile unsigned short *)((base) + (DN_REGISTER_STRIDE * (reg))))
+	((volatile unsigned long *)((base) + (DN_REGISTER_STRIDE * (reg))))
 
-/* Read a SONIC register */
+/* Read a SONIC register (32-bit access, low halfword) */
 #define DN_READ_REG(base, reg)						\
-	(*DN_REG_ADDR((base), (reg)))
+	((unsigned short)((*(DN_REG_ADDR((base), (reg)))) & 0xFFFF))
 
-/* Write a SONIC register */
+/* Write a SONIC register (32-bit access, value in low halfword) */
 #define DN_WRITE_REG(base, reg, val)					\
-	(*DN_REG_ADDR((base), (reg)) = (val))
+	(*(DN_REG_ADDR((base), (reg))) = ((unsigned long)(val) & 0xFFFF))
 
 /* Maximum number of cards supported (one per PDS slot) */
 #define N_DN   3
@@ -140,4 +148,4 @@ int ren_output(struct mbuf *, struct socket *);
 /* Internal functions */
 void dn_start(int);
 void dnint(struct args *);
-void dn_reset(int, int);
+int dn_reset(int, int);
