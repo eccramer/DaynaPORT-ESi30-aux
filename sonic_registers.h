@@ -46,7 +46,7 @@
 #define SONIC_REG_RESV1D  0x1D  /* Reserved */
 #define SONIC_REG_RESV1E  0x1E  /* Reserved */
 #define SONIC_REG_LLFA    0x1F  /* Last Link Field Address */
-#define SONIC_REG_TTDA    0x20  /* Transmit Transmit Descriptor Address */
+#define SONIC_REG_TTDA    0x20  /* Temporary Transmit Descriptor Address */
 #define SONIC_REG_CEP     0x21  /* CAM Entry Pointer */
 #define SONIC_REG_CAP2    0x22  /* CAM Address Port 2 (MSB) */
 #define SONIC_REG_CAP1    0x23  /* CAM Address Port 1 */
@@ -66,30 +66,37 @@
 
 /*
  * Command Register (CR) bits
+ *
+ * NOTE: the DP83934 (SONIC-T) Command Register is packed into the
+ * LOW half of the register (bits 9-0); the lower-order bits here
+ * match Linux macsonic exactly.  The previous version of this
+ * header used bits 15-5 here, which silently disabled every SONIC
+ * command (RXEN/TXP/LCAM/RRRA were all no-ops; CR_RRRA would
+ * actually re-enter reset mode).
  */
-#define CR_RST     BIT(15)  /* Software Reset */
-#define CR_RRDIS   BIT(14)  /* Receive/Receive Descriptor Disable */
-#define CR_HTX     BIT(13)  /* Hold Transmit */
-#define CR_TXP     BIT(12)  /* Transmit Packets */
-#define CR_RXDIS   BIT(11)  /* Receiver Disable */
-#define CR_RXEN    BIT(10)  /* Receiver Enable */
-#define CR_STP     BIT(9)   /* Stop Timer */
-#define CR_STR     BIT(8)   /* Start Timer */
-#define CR_RRRA    BIT(7)   /* Read Receive Resource Area */
-#define CR_LCAM    BIT(6)   /* Load CAM */
-#define CR_CR      BIT(5)   /* Clear Reset (in normal mode, this is always 1) */
+#define CR_LCAM    BIT(9)   /* Load CAM */
+#define CR_RRRA    BIT(8)   /* Read Receive Resource Area */
+#define CR_RST     BIT(7)   /* Software Reset */
+#define CR_STP     BIT(4)   /* Stop Timer */
+#define CR_STR     BIT(5)   /* Start (watchdog) Timer */
+#define CR_RXEN    BIT(3)   /* Receiver Enable */
+#define CR_RXDIS   BIT(2)   /* Receiver Disable */
+#define CR_TXP     BIT(1)   /* Transmit Packets */
+#define CR_HTX     BIT(0)   /* Hold Transmit */
+/* Exit reset: writing any CR value with RST=0 clears RST (this is
+ * the one bit for which writing 0 has an effect). */
+#define CR_CR      0
 
 /*
  * Data Configuration Register (DCR) bits
  */
 #define DCR_EXBUS  BIT(15)  /* External Bus Mode */
 #define DCR_LBR    BIT(13)  /* Late Bus Retry */
-#define DCR_SBUS   BIT(12)  /* Synchronous Bus */
-#define DCR_USR1   BIT(12)  /* USR1 pin output (when DCR_SBUS=0) */
-#define DCR_USR0   BIT(11)  /* USR0 pin output (when DCR_SBUS=0) */
-#define DCR_PO2    BIT(10)  /* Programmable Output 2 */
-#define DCR_PO1    BIT(9)   /* Programmable Output 1 (latched USR1) */
-#define DCR_PO0    BIT(8)   /* Programmable Output 0 (latched USR0) */
+#define DCR_PO1    BIT(12)  /* Programmable Output 1 */
+#define DCR_PO0    BIT(11)  /* Programmable Output 0 */
+#define DCR_SBUS   BIT(10)  /* Synchronous Bus */
+#define DCR_USR1   BIT(9)   /* USR1 instruction bit (latched when bus master) */
+#define DCR_USR0   BIT(8)   /* USR0 instruction bit (latched when bus master) */
 #define DCR_DW     BIT(5)   /* Data Width: 0=16-bit, 1=32-bit */
 #define DCR_BMS    BIT(4)   /* Block Mode Select */
 #define DCR_RFT1   BIT(3)   /* Receive FIFO Threshold bit 1 */
@@ -115,19 +122,29 @@
 
 /*
  * Receive Control Register (RCR) bits
- * Configuration (write) bits
+ * Configuration (write) bits and Status (read-only) bits.
+ * Layout per DP83934 Figure 6-6.  The previous version of this
+ * header mis-assigned bits 9/8 to multicast/broadcast CONFIG and
+ * put PRX at bit 15; writing RCR |= 0x0300 actually selected MAC
+ * loopback and the PRX check could never match.  Accepting
+ * broadcast/multicast is done with BRD/AMC; MC/BC are RX status.
  */
-#define RCR_ERR    BIT(15)  /* Accept Errored Packets */
-#define RCR_RNT    BIT(10)  /* Accept Runt Packets */
-#define RCR_MC     BIT(9)   /* Accept Multicast (hash match) */
-#define RCR_BC     BIT(8)   /* Accept Broadcast */
-#define RCR_LPKT   BIT(7)   /* Accept Long Packet (>1518 bytes) */
-#define RCR_CRS    BIT(5)   /* Accept Carrier Error */
-#define RCR_COL    BIT(4)   /* Accept Collision */
-#define RCR_CRCR   BIT(3)   /* Accept CRC Error */
-#define RCR_FAER   BIT(2)   /* Accept Frame Alignment Error */
-#define RCR_LB1    BIT(1)   /* Loopback Mode bit 1 */
-#define RCR_LB0    BIT(0)   /* Loopback Mode bit 0 */
+#define RCR_ERR    BIT(15)  /* Accept Errored Packets (config) */
+#define RCR_RNT    BIT(14)  /* Accept Runt Packets (config) */
+#define RCR_BRD    BIT(13)  /* Accept Broadcast Packets (config) */
+#define RCR_PRO    BIT(12)  /* Physical Promiscuous Mode (config) */
+#define RCR_AMC    BIT(11)  /* Accept All Multicast Packets (config) */
+#define RCR_LB1    BIT(10)  /* Loopback Mode bit 1 (config) */
+#define RCR_LB0    BIT(9)   /* Loopback Mode bit 0 (config) */
+#define RCR_MC     BIT(8)   /* Multicast Packet Received (status) */
+#define RCR_BC     BIT(7)   /* Broadcast Packet Received (status) */
+#define RCR_LPKT   BIT(6)   /* Last Packet in RBA (status) */
+#define RCR_CRS    BIT(5)   /* Carrier Sense Activity (status) */
+#define RCR_COL    BIT(4)   /* Collision Activity (status) */
+#define RCR_CRCR   BIT(3)   /* CRC Error (status) */
+#define RCR_FAER   BIT(2)   /* Frame Alignment Error (status) */
+#define RCR_LBK    BIT(1)   /* Loopback Packet Received (status) */
+#define RCR_PRX    BIT(0)   /* Packet Received OK (status) */
 /* Loopback encodings */
 #define RCR_LB_NONE    0
 #define RCR_LB_MAC     RCR_LB0
@@ -135,9 +152,8 @@
 #define RCR_LB_EXT     (RCR_LB1 | RCR_LB0)
 
 /* Status (read-only) bits in RCR */
-#define RCR_PRX    BIT(15)  /* Packet Received (status) */
-#define RCR_CRC    BIT(3)   /* CRC Error (status) */
-#define RCR_FAE    BIT(2)   /* Frame Alignment Error (status) */
+#define RCR_CRC    RCR_CRCR
+#define RCR_FAE    RCR_FAER
 
 /*
  * Transmit Control Register (TCR) bits
@@ -148,21 +164,23 @@
 #define TCR_CRCI   BIT(13)  /* CRC Inhibit */
 #define TCR_EXDIS  BIT(12)  /* Excessive Deferral Timer Disable */
 
-/* Status (read-only) bits */
-#define TCR_PTX    BIT(15)  /* Packet Transmitted (status) */
-#define TCR_BCM    BIT(14)  /* Byte Count Mismatch */
-#define TCR_FU     BIT(13)  /* FIFO Underrun */
-#define TCR_EXC    BIT(12)  /* Excessive Collisions */
-#define TCR_CRLS   BIT(11)  /* Carrier Loss */
+/* Status (read-only) bits.  Layout per DP83934 Figure 6-7 /
+ * Figure 5-15; the previous header put PTX/FU/EXC at bits 15/13/12
+ * (those are actually config bits), so transmit status was bogus. */
 #define TCR_EXD    BIT(10)  /* Excessive Deferral */
 #define TCR_DEF    BIT(9)   /* Deferred */
 #define TCR_NCRS   BIT(8)   /* No Carrier Sense */
-#define TCR_PMB    BIT(7)   /* Preamble */
-#define TCR_COLL   BIT(6)   /* Collision Detected */
+#define TCR_CRLS   BIT(7)   /* Carrier Loss */
+#define TCR_EXC    BIT(6)   /* Excessive Collisions */
+#define TCR_OWC    BIT(5)   /* Out of Window Collision */
+#define TCR_PMB    BIT(3)   /* Preamble (Packet Monitored Bad) */
+#define TCR_FU     BIT(2)   /* FIFO Underrun */
+#define TCR_BCM    BIT(1)   /* Byte Count Mismatch */
+#define TCR_PTX    BIT(0)   /* Packet Transmitted Ok */
 
-/* Transmit collision count mask */
-#define TCR_COLCNT_SHIFT  4
-#define TCR_COLCNT_MASK   BITS(3)
+/* Transmit collision count (TXpkt.status bits 15-11) */
+#define TCR_COLCNT_SHIFT  11
+#define TCR_COLCNT_MASK   BITS(4)
 
 /*
  * Interrupt Mask Register (IMR) bits

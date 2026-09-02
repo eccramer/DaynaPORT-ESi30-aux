@@ -73,31 +73,84 @@
 /*
  * Device descriptor area in memory:
  *
- * All descriptor areas (TDA, RDA, RRA, buffers) must be within
+ * All descriptor areas (TDA, RDA, RRA, CDA, buffers) must be within
  * a single 64KB aligned region because the SONIC uses 16-bit
- * upper address registers.
+ * lower address registers plus fixed upper registers.
+ *
+ * The SONIC is in 32-bit DMA mode (DCR:DW set).  In 32-bit mode
+ * every service-request descriptor field occupies a full long word;
+ * on this big-endian m68k bus the SONIC-T reads the 16-bit field
+ * from D[15:0], i.e. the LOW word of each long word (bytes +0..+1
+ * are D[31:16] and are ignored — DP83934 datasheet: "in 32-bit mode
+ * the upper word D[31:16] is not used").  The field constants below
+ * are therefore SHORT-WORD indices into an unsigned short view of a
+ * descriptor entry, i.e. byte offset = index*2.  Field N occupies
+ * the long word at byte N*4, and its value is at word index N*2+1.
+ * This matches Linux macsonic's big-endian 32-bit sonic_buf_put()
+ * (base + (offset*2) + 1) and the working register-file convention
+ * (DN_WRITE_REG stores the 16-bit value in the low halfword).
  *
  * Layout (all offsets from descriptor_base):
- *   0x0000 - TDA:   DN_NUM_TDS transmit descriptors  (4 * 64  = 256)
- *   0x0100 - RDA:   DN_NUM_RDS receive descriptors   (8 * 32  = 256)
- *   0x0200 - RRA:   DN_NUM_RRS receive resource entries (8*16 = 128)
- *   0x0280 - TXBUF: Transmit DMA buffer               (2048 bytes)
- *   0x0A80 - RB:    Receive buffers (8 * 2048         = 16384 bytes)
+ *   0x0000 - TDA:   DN_NUM_TDS transmit descriptors  (4 * 32  = 128)
+ *   0x0080 - RDA:   DN_NUM_RDS receive descriptors   (8 * 28  = 224)
+ *   0x0160 - RRA:   DN_NUM_RRS receive resource entries (8*16 = 128)
+ *   0x01E0 - TXBUF: Transmit DMA buffer               (2048 bytes)
+ *   0x09E0 - RB:    Receive buffers (8 * 2048         = 16384 bytes)
+ *   0x49E0 - CDA:   CAM descriptor area               (260 bytes)
  */
 #define DN_TDA_OFFSET    0x0000
-#define DN_RDA_OFFSET    0x0100
-#define DN_RRA_OFFSET    0x0200
-#define DN_TXBUF_OFFSET  0x0280
+#define DN_RDA_OFFSET    0x0080
+#define DN_RRA_OFFSET    0x0160
+#define DN_TXBUF_OFFSET  0x01E0
 #define DN_TXBUF_SIZE    2048
-#define DN_RB_OFFSET     0x0A80
-#define DN_DESC_SIZE     (DN_RB_OFFSET + (DN_NUM_RRS * DN_RBSIZE * 2))
+#define DN_RB_OFFSET     0x09E0
+#define DN_CDA_OFFSET    0x49E0
+#define DN_DESC_SIZE     (DN_CDA_OFFSET + DN_CDA_SIZE)
 
-/* Size of one transmit descriptor entry in 32-bit mode */
-#define DN_TD_SIZE       64
-/* Size of one receive descriptor entry in 32-bit mode */
-#define DN_RD_SIZE       32
-/* Size of one receive resource entry in 32-bit mode */
+/* Size of one transmit descriptor entry in 32-bit mode (8 long words) */
+#define DN_TD_SIZE       32
+/* Size of one receive descriptor entry in 32-bit mode (7 long words) */
+#define DN_RD_SIZE       28
+/* Size of one receive resource entry in 32-bit mode (4 long words) */
 #define DN_RR_SIZE       16
+
+/* CAM descriptor area: entries each 4 long words (16 bytes) plus a
+ * trailing CAM-enable long word read by the SONIC during the LCAM
+ * command (Linux macsonic: SIZEOF_SONIC_CDA = (16*4)+1 units). */
+#define DN_NUM_CAM       16
+#define DN_CD_SIZE       16
+#define DN_CDA_SIZE      ((DN_NUM_CAM * DN_CD_SIZE) + 4)
+#define DN_CDA_CAMEN_OFF (DN_CDA_OFFSET + DN_NUM_CAM * DN_CD_SIZE)
+
+/* Transmit descriptor (TDA) field indices, as 16-bit words into the
+ * entry.  Byte offset of field N is N*4, value at word index N*2+1. */
+#define DN_TD_STATUS      1
+#define DN_TD_CONFIG      3
+#define DN_TD_PKTSIZE     5
+#define DN_TD_FRAGCOUNT   7
+#define DN_TD_FRAGPTR_L   9
+#define DN_TD_FRAGPTR_H  11
+#define DN_TD_FRAGSIZE   13
+#define DN_TD_LINK       15
+
+/* Receive descriptor (RDA) field indices, as 16-bit words into the
+ * entry.  Order per DP83934 Figure 5-6 / macsonic: status, byte count,
+ * pkt_ptr0(L), pkt_ptr1(H), seq_no, link, in-use. */
+#define DN_RD_STATUS      1
+#define DN_RD_PKTLEN      3
+#define DN_RD_PKTPTR_L    5
+#define DN_RD_PKTPTR_H    7
+#define DN_RD_SEQNO       9
+#define DN_RD_LINK       11
+#define DN_RD_INUSE      13
+
+/* Receive resource (RRA) field indices, as 16-bit words into the
+ * entry.  Order per Figure 5-4 / macsonic: addr0(L), addr1(H),
+ * wc0(L), wc1(H). */
+#define DN_RR_BUFPTR_L    1
+#define DN_RR_BUFPTR_H    3
+#define DN_RR_BUFSIZE_L   5
+#define DN_RR_BUFSIZE_H   7
 
 /*
  * Softc structure -- one per installed card.

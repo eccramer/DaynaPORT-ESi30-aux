@@ -285,8 +285,9 @@ dn_init_card(sc)
 	 * Exit reset.  Per the datasheet, clearing RST is itself a
 	 * command: two writes are required to issue a CR command when
 	 * RST is set -- one to clear RST, one to issue the command.
-	 * The second write issues CR_CR (catch) in normal mode, and
-	 * serves as the command terminator.
+	 * Writing CR=0 (RST cleared, no other bit set) exits reset
+	 * without issuing any command; later steps issue RRRA/LCAM/
+	 * RXEN (bits 8/9/3) with the correct low-half CR encoding.
 	 */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_CR);
 
@@ -298,30 +299,24 @@ dn_init_card(sc)
 	rra_phys = desc_phys + DN_RRA_OFFSET;
 
 	/*
-	 * Initialize TDA entries (circular list with EOL on last).
-	 * Each entry: [status, config, pkt_size, frag_count,
-	 *               frag_ptr0, frag_ptr1, frag_size, ..., link]
-	 * For a single-fragment entry, link is at word offset 7.
+	 * Initialize TDA entries.  Each entry is written with an EOL in
+	 * its link field, and dn_start() sets the link+EOL per transmit,
+	 * so the SONIC processes exactly one descriptor per TXP command.
+	 * Link field is word index DN_TD_LINK (byte 30, long-word 7).
 	 */
 	for (i = 0; i < DN_NUM_TDS; i++) {
 		unsigned short *tda = (unsigned short *)(desc + DN_TDA_OFFSET +
 			(i * DN_TD_SIZE));
-		unsigned int next_phys;
-		int next_i = (i + 1) % DN_NUM_TDS;
 
-		next_phys = tda_phys + (next_i * DN_TD_SIZE);
-		if (next_i == 0) {
-			/* Last entry marks EOL, points back to first */
-			tda[7] = (next_phys & 0xFFFF) | 0x0001;
-		} else {
-			tda[7] = (next_phys & 0xFFFF);
-		}
+		tda[DN_TD_STATUS] = 0;   /* clear status */
+		tda[DN_TD_LINK] = 0x0001; /* EOL */
 	}
 
 	/*
-	 * Initialize RDA entries (circular list).
-	 * Each entry: [status, byte_count, pkt_ptr0, pkt_ptr1,
-	 *               seq_no, link]
+	 * Initialize RDA entries (circular list, EOL on last).
+	 * Each descriptor is handed to the SONIC with in-use set; the
+	 * SONIC clears in-use and writes status when it has finished
+	 * with a descriptor.  Link field is word index DN_RD_LINK.
 	 */
 	for (i = 0; i < DN_NUM_RDS; i++) {
 		unsigned short *rda = (unsigned short *)(desc + DN_RDA_OFFSET +
@@ -329,16 +324,17 @@ dn_init_card(sc)
 		int next_i = (i + 1) % DN_NUM_RDS;
 		unsigned int next_rda_phys = rda_phys + (next_i * DN_RD_SIZE);
 
-		rda[0] = 0;  /* status: clear to start */
+		rda[DN_RD_STATUS] = 0;  /* status: clear to start */
+		rda[DN_RD_INUSE] = 1;   /* hand descriptor to the SONIC */
 		if (next_i == 0)
-			rda[5] = (next_rda_phys & 0xFFFF) | 0x0001;
+			rda[DN_RD_LINK] = (next_rda_phys & 0xFFFF) | 0x0001;
 		else
-			rda[5] = (next_rda_phys & 0xFFFF);
+			rda[DN_RD_LINK] = (next_rda_phys & 0xFFFF);
 	}
 
 	/*
 	 * Initialize RRA entries with receive buffer addresses.
-	 * Each entry: [ptr0, ptr1, wc0, wc1]
+	 * In 32-bit mode each RRA field is at a long-word offset.
 	 */
 	for (i = 0; i < DN_NUM_RRS; i++) {
 		unsigned short *rra = (unsigned short *)(desc + DN_RRA_OFFSET +
@@ -346,10 +342,10 @@ dn_init_card(sc)
 		unsigned int buf_phys = desc_phys + DN_RB_OFFSET +
 			(i * DN_RBSIZE * 2);
 
-		rra[0] = buf_phys & 0xFFFF;
-		rra[1] = buf_phys >> 16;
-		rra[2] = DN_RBSIZE;
-		rra[3] = 0;
+		rra[DN_RR_BUFPTR_L] = buf_phys & 0xFFFF;
+		rra[DN_RR_BUFPTR_H] = buf_phys >> 16;
+		rra[DN_RR_BUFSIZE_L] = DN_RBSIZE;
+		rra[DN_RR_BUFSIZE_H] = 0;
 	}
 
 	/* Step 4: Load CAM with MAC address from PROM */
@@ -365,6 +361,26 @@ dn_init_card(sc)
 		 * slot, which would fault and panic the kernel.  If the
 		 * bytes read don't form a plausible MAC we fall back to
 		 * a locally-administered link-local address below.
+		 *
+		 * KNOWN ISSUE: dnprobe -rom 9 dumped the ENTIRE decl-ROM
+		 * box (+0xFFFF00..+0xFFFFFF) and the MAC 00:80:19:0b:4a:3c
+		 * was NOT present anywhere in it.  The top bytes here
+		 * (+0xFFFFFA..+0xFFFFFF) are the format/byte-lane/sanity
+		 * fields (0xFFFFFE=0x5A, 0xFFFFFF=0xFF).  The MAC is not
+		 * stored in the declaration ROM on this card, so parsing
+		 * the decl-ROM directory (dnprobe.c walk) also cannot
+		 * find it.  Likely real homes: a page of the 16MB slot
+		 * window outside the decl-ROM box, or a serial EEPROM
+		 * reachable through the SONIC's EEPROM port.
+		 *
+		 * NOTE: the all-FF/all-00 fallback below is FUNCTIONALLY
+		 * SUFFICIENT for networking - it is loaded into CAM entry
+		 * 0 AND advertised in ARP replies, so the peer caches the
+		 * same address the SONIC matches.  It only breaks cases
+		 * where a peer expects the true burned-in MAC (e.g. a
+		 * static ARP entry for the real 00:80:19:0b:4a:3c).
+		 * FIXME: scan the slot window for the 00:80:19 OUI, or
+		 * drive the SONIC EEPROM port, to recover the true MAC.
 		 */
 		mac_off = DN_PROM_OFFSET;
 		if (mac_off + 6 > 0x1000000UL)	/* never leave the window */
@@ -386,15 +402,42 @@ dn_init_card(sc)
 		bcopy(prom_addr, sc->dn_addr, 6);
 		localetheraddr(sc->dn_addr, NULL);
 
-		/* Load CAM entry 0 with MAC address */
-		DN_WRITE_REG(sc->sonic, SONIC_REG_CEP, 0);
-		DN_WRITE_REG(sc->sonic, SONIC_REG_CAP0,
-			     (prom_addr[0] << 8) | prom_addr[1]);
-		DN_WRITE_REG(sc->sonic, SONIC_REG_CAP1,
-			     (prom_addr[2] << 8) | prom_addr[3]);
-		DN_WRITE_REG(sc->sonic, SONIC_REG_CAP2,
-			     (prom_addr[4] << 8) | prom_addr[5]);
-		DN_WRITE_REG(sc->sonic, SONIC_REG_CE, 0x0001);
+		/*
+		 * Load the CAM through the CAM Descriptor Area (CDA) and
+		 * the LCAM command, exactly as Linux macsonic does.
+		 * Build the CDA in the descriptor region:
+		 *   entry i  -> { entry_ptr=i, CAP0, CAP1, CAP2 }  4 long words
+		 *   trailing -> CAM-enable word (only entry 0 enabled)
+		 * then program CDP/CDC and issue CR_LCAM so the SONIC DMs
+		 * the CDA and programs its on-chip CAM.  Without this the
+		 * CAM is empty and the SONIC rejects every unicast frame.
+		 */
+		{
+			unsigned short *cda = (unsigned short *)(desc +
+				DN_CDA_OFFSET);
+			unsigned int cda_phys = desc_phys + DN_CDA_OFFSET;
+
+			for (i = 0; i < DN_NUM_CAM; i++) {
+				/* Entry pointer: word index 1 (long word 0) */
+				cda[(i * (DN_CD_SIZE / 2)) + 1] = i;
+			}
+			/* CAP0/CAP1/CAP2: word indices 3,5,7 (long words 1,2,3) */
+			cda[3] = (prom_addr[0] << 8) | prom_addr[1];
+			cda[5] = (prom_addr[2] << 8) | prom_addr[3];
+			cda[7] = (prom_addr[4] << 8) | prom_addr[5];
+			/* CAM-enable word immediately after the last entry */
+			cda[(DN_NUM_CAM * (DN_CD_SIZE / 2)) + 1] = 0x0001;
+
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CDP,
+				     cda_phys & 0xFFFF);
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CDC, DN_NUM_CAM);
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_LCAM);
+			for (i = 0; i < 1000000; i++) {
+				if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) &
+				      CR_LCAM))
+					break;
+			}
+		}
 	}
 
 	/* Step 5: Initialize buffer management registers */
@@ -407,12 +450,19 @@ dn_init_card(sc)
 	DN_WRITE_REG(sc->sonic, SONIC_REG_URRA, rra_phys >> 16);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_RSA,  rra_phys & 0xFFFF);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_REA,
-		     (rra_phys + DN_NUM_RRS * DN_RR_SIZE - 2) & 0xFFFF);
+		     (rra_phys + DN_NUM_RRS * DN_RR_SIZE) & 0xFFFF);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_RRP, rra_phys & 0xFFFF);
-	DN_WRITE_REG(sc->sonic, SONIC_REG_RWP, rra_phys & 0xFFFF);
+	/* RWP starts one entry behind RRP so that all DN_NUM_RRS
+	 * resources are available to the SONIC.  RWP == RRP would mean
+	 * "resources exhausted" and would stall reception immediately. */
+	DN_WRITE_REG(sc->sonic, SONIC_REG_RWP,
+		     (rra_phys + (DN_NUM_RRS - 1) * DN_RR_SIZE) & 0xFFFF);
 
-	/* Set EOBC: minimum space remaining to trigger new RBA */
-	DN_WRITE_REG(sc->sonic, SONIC_REG_EOBC, DN_RBSIZE - DN_MTU_WORDS - 4);
+	/* End-of-Buffer condition: trigger a new RBA near the end of the
+	 * current receive buffer.  The value must be an even (double-word)
+	 * quantity in 32-bit mode; DN_RBSIZE-2 matches Linux macsonic
+	 * (EOBC = (RBSIZE>>1) - 2) for a 2048-byte RBA. */
+	DN_WRITE_REG(sc->sonic, SONIC_REG_EOBC, DN_RBSIZE - 2);
 
 	/* Step 6: Issue RRRA command to load first resource entries.
 	 * Poll for completion with a bounded retry so a non-responding
@@ -426,10 +476,11 @@ dn_init_card(sc)
 	/*
 	 * Step 7: Set up receive/transmit control and interrupts.
 	 *
-	 * RCR: Accept physical (CAM match), broadcast, and multicast.
-	 *      Reject runts and errored frames.
+	 * RCR: Accept physical (CAM match) and broadcast (ARP) frames.
+	 *      BRD is bit 13 (DP83934 Fig 6-6); the old RCR_MC|RCR_BC
+	 *      write (0x0300) would have set LB0 = MAC loopback.
 	 */
-	DN_WRITE_REG(sc->sonic, SONIC_REG_RCR, RCR_MC | RCR_BC);
+	DN_WRITE_REG(sc->sonic, SONIC_REG_RCR, RCR_BRD);
 
 	/* TCR: Enable CRC generation */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_TCR, 0);
@@ -644,13 +695,17 @@ dn_start(unit)
 		(entry * DN_TD_SIZE));
 	txbuf_phys = sc->desc_base_phys + DN_TXBUF_OFFSET;
 
-	tda[0] = 0;				/* clear status */
-	tda[1] = 0;				/* config */
-	tda[2] = len;				/* pkt_size */
-	tda[3] = 1;				/* frag_count */
-	tda[4] = txbuf_phys & 0xFFFF;		/* frag_ptr0 */
-	tda[5] = txbuf_phys >> 16;		/* frag_ptr1 */
-	tda[6] = len;				/* frag_size */
+	tda[DN_TD_STATUS] = 0;			/* clear status */
+	tda[DN_TD_CONFIG] = 0;			/* config */
+	tda[DN_TD_PKTSIZE] = len;		/* pkt_size */
+	tda[DN_TD_FRAGCOUNT] = 1;		/* frag_count */
+	tda[DN_TD_FRAGPTR_L] = txbuf_phys & 0xFFFF; /* frag_ptr0 */
+	tda[DN_TD_FRAGPTR_H] = txbuf_phys >> 16;    /* frag_ptr1 */
+	tda[DN_TD_FRAGSIZE] = len;		/* frag_size */
+	/* Terminate the descriptor list after this one packet (EOL) so
+	 * the SONIC does not follow the ring and transmit unused
+	 * descriptors.  CTDA points here, so one TXP = one packet. */
+	tda[DN_TD_LINK] = (tda_entry_phys & 0xFFFF) | 0x0001;
 
 	sc->tx_active = 1;
 
@@ -717,7 +772,7 @@ dnint(args)
 		/* Find the TDA entry that was just transmitted */
 		entry = (sc->tx_next - 1 + DN_NUM_TDS) % DN_NUM_TDS;
 		status = ((unsigned short *)(desc + DN_TDA_OFFSET +
-			  (entry * DN_TD_SIZE)))[0];
+			  (entry * DN_TD_SIZE)))[DN_TD_STATUS];
 
 		if (status & TCR_EXC) {
 			sc->dn_if.if_oerrors++;
@@ -744,7 +799,7 @@ dnint(args)
 			unsigned short *rda = (unsigned short *)(desc +
 				DN_RDA_OFFSET + (rx_entry * DN_RD_SIZE));
 
-			if ((rda[0] & RCR_PRX) == 0)
+			if ((rda[DN_RD_STATUS] & RCR_PRX) == 0)
 				break;
 
 			dn_rpkt(sc);
@@ -794,7 +849,7 @@ dn_rpkt(sc)
 	rda = (unsigned short *)(desc + DN_RDA_OFFSET +
 		(rx_entry * DN_RD_SIZE));
 
-	if ((rda[0] & RCR_PRX) == 0)
+	if ((rda[DN_RD_STATUS] & RCR_PRX) == 0)
 		return;
 
 	ifp->if_ipackets++;
@@ -875,10 +930,10 @@ release:
 
 		rra = (unsigned short *)(sc->desc_base + DN_RRA_OFFSET +
 			(rr_entry * DN_RR_SIZE));
-		rra[0] = buf_phys & 0xFFFF;
-		rra[1] = buf_phys >> 16;
-		rra[2] = DN_RBSIZE;
-		rra[3] = 0;
+		rra[DN_RR_BUFPTR_L] = buf_phys & 0xFFFF;
+		rra[DN_RR_BUFPTR_H] = buf_phys >> 16;
+		rra[DN_RR_BUFSIZE_L] = DN_RBSIZE;
+		rra[DN_RR_BUFSIZE_H] = 0;
 
 		/* Advance RRA write pointer */
 		rr_entry = (rr_entry + 1) % DN_NUM_RRS;
@@ -893,13 +948,14 @@ release:
 		unsigned int next_rda_phys = sc->desc_base_phys +
 			DN_RDA_OFFSET + (next_rx * DN_RD_SIZE);
 
-		rda[0] = 0;				/* clear status */
-		rda[5] = next_rda_phys & 0xFFFF;	/* link to next */
+		rda[DN_RD_STATUS] = 0;				/* clear status */
+		rda[DN_RD_INUSE] = 1;			/* return to the SONIC */
+		rda[DN_RD_LINK] = next_rda_phys & 0xFFFF;	/* link to next */
 		/* Mark EOL if we wrapped */
 		if (next_rx == 0)
-			rda[5] |= 0x0001;
+			rda[DN_RD_LINK] |= 0x0001;
 		else
-			rda[5] &= ~0x0001;
+			rda[DN_RD_LINK] &= ~0x0001;
 
 		sc->rx_next = next_rx;
 	}
@@ -922,18 +978,19 @@ dn_rx_copy(sc)
 	rda = (unsigned short *)(desc + DN_RDA_OFFSET +
 		(rx_entry * DN_RD_SIZE));
 
-	if ((rda[0] & RCR_PRX) == 0)
+	if ((rda[DN_RD_STATUS] & RCR_PRX) == 0)
 		return NULL;
 
-	/* Byte count minus 4-byte FCS */
-	len = rda[1] - 4;
+	/* Byte count reported by the SONIC-T (excludes FCS) */
+	len = rda[DN_RD_PKTLEN];
 
 	if (len < 12 || len > ETHERMTU + sizeof(struct ether_header))
 		return NULL;
 
 	/* Locate the buffer (convert physical address to virtual) */
 	{
-		unsigned int buf_phys = (rda[3] << 16) | rda[2];
+		unsigned int buf_phys = (rda[DN_RD_PKTPTR_H] << 16) |
+			rda[DN_RD_PKTPTR_L];
 		buf = sc->desc_base + (buf_phys - sc->desc_base_phys);
 	}
 
@@ -1074,11 +1131,11 @@ dn_update_multicast(sc)
 
 	if (i < 64) {
 		unsigned short rcr = DN_READ_REG(sc->sonic, SONIC_REG_RCR);
-		rcr |= RCR_MC;
+		rcr |= RCR_AMC;
 		DN_WRITE_REG(sc->sonic, SONIC_REG_RCR, rcr);
 	} else {
 		unsigned short rcr = DN_READ_REG(sc->sonic, SONIC_REG_RCR);
-		rcr &= ~RCR_MC;
+		rcr &= ~RCR_AMC;
 		DN_WRITE_REG(sc->sonic, SONIC_REG_RCR, rcr);
 	}
 }
