@@ -125,6 +125,7 @@ autoconfig:	.FAKE
 		sync; sync; sync
 		@echo
 		@echo "You are now ready to shutdown and boot the new kernel."
+		tput bel
 
 clean:		.FAKE
 		rm -f *.o

@@ -52,6 +52,47 @@
 
 #include "if_dn.h"
 
+/*
+ * DMA memory allocation model (see dn_init()).
+ *
+ * A/UX's memreg_* family is a BOOT-TIME allocator: the kernel carves
+ * its buffer cache and page tables from the region during startup
+ * (startup.c: memalloctables / initmemfree).  By the time a driver
+ * runs, initmemfree() has parked pfd_curbase inside the kernel's own
+ * pfdat page-descriptor array, so any runtime memreg_alloc() would
+ * return a "valid" address that is in fact the kernel's page-table
+ * memory -- writing descriptors there corrupts the kernel (this is
+ * the original panic: vn_rele).  Do not call memreg_alloc from a
+ * driver.
+ *
+ * The correct runtime source is kmem_alloc() (COMMON/os/heap_kmem.c),
+ * the kernel heap: a locked, physically contiguous run.  The mapping
+ * of that run depends on which region the A/UX variant carved it from:
+ *
+ *   (a) LOW kernel image region (the kernel runs identity-mapped):
+ *       kmem_alloc() returns 0x1Dxxxx, real RAM at that same address.
+ *       phys = va.  Observed on THIS box (A/UX 3.0.1, "kmem_alloc
+ *       (150244) va 0x1DB000"): the heap sits just below user space in
+ *       the low 2MB of RAM, where va == phys.
+ *
+ *   (b) 0x12000000 kernel .bss region (A/UX 2 startup.c):
+ *       virt 0x12000000 is loaded at phys 0x45000, so
+ *       phys = va - 0x12000000 + 0x45000.
+ *
+ * dn_init() picks the correct formula from the address returned
+ * (below DN_KSEG_VBASE => identity, else .bss-relative), VERIFIES the
+ * derived physical address with an identity write-back check, and
+ * bails out cleanly (never panics) if anything contradicts it.
+ */
+extern char *kmem_alloc();
+
+/* Kernel .bss segment mapping used for case (b): virtual/physical base. */
+#define DN_KSEG_VBASE  0x12000000UL
+#define DN_KSEG_PBASE  0x00045000UL
+
+/* Extra heap handed to the ring so it can be placed 64KB aligned. */
+#define DN_ALLOC_SLACK 0x00020000
+
 #ifndef VERSION
 #define VERSION "<unknown>"
 #endif
@@ -86,26 +127,44 @@ struct uba_device *dn_info[N_DN];
 struct uba_driver dndriver = { dn_probe, dn_attach, NULL, dn_info };
 
 /*
- * DMA descriptor/buffer area in kernel memory.
+ * DMA descriptor/buffer area in system memory.
  *
- * A/UX maps kernel RAM 1:1 (virtual == physical), so the virtual
- * address of this buffer is also the physical address to hand to the
- * SONIC (which DMA-masters this memory directly).  The SONIC needs
- * descriptor fields and the receive buffer area long-word aligned in
- * 32-bit mode; align the base to 32 bytes to be safe.
+ * A/UX does NOT map kernel .bss 1:1 to physical (the kernel's .text,
+ * .data and .bss live at high virtual addresses like 0x12000000 but are
+ * loaded at low physical addresses).  A static BSS array such as the old
+ * dn_desc_mem therefore cannot be handed to the SONIC: its *virtual*
+ * address (e.g. 0x12028700) is not a valid *physical* DMA address, and
+ * handing it to the SONIC as-is makes the chip DMA into nonexistent RAM
+ * (everything reads back as zero).
+ *
+ * The block is allocated from the kernel heap with kmem_alloc() instead
+ * (a locked, physically contiguous run in the .bss segment) and the
+ * physical address derived as phys = va - 0x12000000 + 0x45000.  Real
+ * RAM 0..0x800000 is identity-mapped by the kernel, so the physical
+ * address is verified CPU-accessible via an identity write-back check in
+ * dn_init() before it is handed to the SONIC.
  */
-static unsigned long
-    dn_desc_mem[(DN_DESC_SIZE + sizeof(unsigned long) - 1) /
-		sizeof(unsigned long) + 8];
-#define DN_DESC_BASE	((unsigned char *)(((unsigned int)dn_desc_mem + 31) & \
-			 ~(unsigned int)31))
-
 INTERNAL void dn_init_card(struct dn_softc *);
 INTERNAL void dn_update_multicast(struct dn_softc *);
 INTERNAL int  dn_multicast_hash(unsigned char *);
 INTERNAL int  dn_tx_copy(struct dn_softc *, struct mbuf *, unsigned char *);
 INTERNAL struct mbuf *dn_rx_copy(struct dn_softc *);
 INTERNAL void dn_rpkt(struct dn_softc *);
+
+/* Reverse the bit order of one byte (Dayna PROM stores MACs this way). */
+static unsigned char
+dn_bit_reverse_byte(c)
+	unsigned char c;
+{
+	unsigned char r = 0;
+	int b;
+
+	for (b = 0; b < 8; b++) {
+		r <<= 1;
+		r |= (c >> b) & 1;
+	}
+	return r;
+}
 
 /***********************************************************************
  * Probe
@@ -227,8 +286,101 @@ dn_init(unit)
 	s = splimp();
 
 	if (sc->desc_base == NULL) {
-		sc->desc_base = DN_DESC_BASE;
-		sc->desc_base_phys = (unsigned int)sc->desc_base;
+		char *kmem_base;
+		unsigned int ring_va, ring_phys;
+		int fail = 0;
+
+		/*
+		 * Allocate a private block from the kernel heap and place
+		 * the descriptor/buffer ring inside it so that its
+		 * PHYSICAL address is 64KB aligned.  The SONIC's buffer
+		 * management uses 16-bit link/pointer registers with one
+		 * shared upper-address register per descriptor pool, so
+		 * every descriptor list (TDA 0x0000.., RDA 0x0080.., RRA
+		 * 0x0160.., CDA 0x49E0..; DN_DESC_SIZE = 0x4AE4 < 0x10000)
+		 * must lie inside a single 64KB segment.
+		 *
+		 * The phys <- va translation depends on the region the heap
+		 * came from (see the block-comment above):
+		 *   (a) LOW heap (va < 0x12000000), identity-mapped:
+		 *       phys = va, so va must be 64KB aligned -> the ring
+		 *       is placed at the 64KB-aligned block base (off 0).
+		 *   (b) 0x12000000 .bss heap:
+		 *       phys = va - 0x12000000 + 0x45000, and since 0x45000
+		 *       == 0x5000 (mod 0x10000), phys is 64KB aligned when
+		 *       va == 0xB000 (mod 0x10000) -> the ring is placed at
+		 *       (64KB-aligned base) + 0xB000.
+		 * Every step is validated below; a mapping that contradicts
+		 * the layout prints and shuts the interface down instead of
+		 * corrupting the kernel.
+		 */
+		kmem_base = kmem_alloc(DN_DESC_SIZE + DN_ALLOC_SLACK);
+		if (kmem_base == NULL) {
+			printf("dn%d: kmem_alloc(%u) failed\n",
+			       unit, DN_DESC_SIZE + DN_ALLOC_SLACK);
+			splx(s);
+			return -1;
+		}
+
+		if ((unsigned int)kmem_base >= DN_KSEG_VBASE) {
+			ring_va = (((unsigned int)kmem_base + 0xFFFF) &
+				~0xFFFFU) + 0xB000;
+			ring_phys = (ring_va - DN_KSEG_VBASE) + DN_KSEG_PBASE;
+		} else {
+			ring_va = ((unsigned int)kmem_base + 0xFFFF) &
+				~0xFFFFU;
+			ring_phys = ring_va;
+		}
+
+		if (ring_va + DN_DESC_SIZE >
+		    (unsigned int)kmem_base + DN_DESC_SIZE + DN_ALLOC_SLACK)
+			fail = 1;
+		if (ring_phys + DN_DESC_SIZE > DN_MAX_RAM_ADDR)
+			fail = 1;
+		if ((ring_phys & 0xFFFF) != 0)
+			fail = 1;
+
+		/* Identity write-back check: low alias must reach the page.
+		 * In identity mode (a) alias == va, so this doubles as a
+		 * liveness test that the block really is writable RAM; in
+		 * .bss mode (b) it proves the translated ring_phys aliases
+		 * ring_va before the SONIC is allowed to DMA there. */
+		if (!fail) {
+			volatile unsigned char *alias =
+				(unsigned char *)ring_phys;
+			volatile unsigned char *real =
+				(unsigned char *)ring_va;
+			unsigned char save;
+
+			if ((unsigned int)ring_va == ring_phys) {
+				save = *real;
+				*real = 0xA5;
+				if (*real != 0xA5)
+					fail = 1;
+				*real = save;
+			} else {
+				save = *real;
+				*alias = 0x5A;
+				*real = 0xA5;
+				if (*alias != 0xA5 || *real != 0xA5)
+					fail = 1;
+				*real = save;
+			}
+		}
+
+		printf("dn%d: kmem_alloc(%u) va 0x%x phys 0x%x%s\n",
+		       unit, DN_DESC_SIZE + DN_ALLOC_SLACK,
+		       ring_va, ring_phys, fail ? " (MAP CHECK FAILED)" : "");
+
+		if (fail) {
+			printf("dn%d: DMA memory unusable, interface down\n",
+			       unit);
+			splx(s);
+			return -1;
+		}
+
+		sc->desc_base = (unsigned char *)ring_va;
+		sc->desc_base_phys = ring_phys;
 	}
 	bzero(sc->desc_base, DN_DESC_SIZE);
 
@@ -290,6 +442,9 @@ dn_init_card(sc)
 	 * RXEN (bits 8/9/3) with the correct low-half CR encoding.
 	 */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_CR);
+	printf("dn%d: CR after reset=0x%04x DCR=0x%04x\n", sc->unit,
+	       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF,
+	       DN_READ_REG(sc->sonic, SONIC_REG_DCR) & 0xFFFF);
 
 	/* Step 3: Set up memory structures */
 	bzero(desc, DN_DESC_SIZE);
@@ -348,99 +503,13 @@ dn_init_card(sc)
 		rra[DN_RR_BUFSIZE_H] = 0;
 	}
 
-	/* Step 4: Load CAM with MAC address from PROM */
-	{
-		unsigned char prom_addr[6];
-		unsigned long mac_off;
-
-		/*
-		 * Try to read the MAC from the declaration PROM.  The
-		 * PROM box occupies slot_base + 0xFFFF00..0xFFFFFF.
-		 * Clamp the probe so a 6-byte read can never cross the
-		 * top of the 16MB slot window into the next (unmapped)
-		 * slot, which would fault and panic the kernel.  If the
-		 * bytes read don't form a plausible MAC we fall back to
-		 * a locally-administered link-local address below.
-		 *
-		 * KNOWN ISSUE: dnprobe -rom 9 dumped the ENTIRE decl-ROM
-		 * box (+0xFFFF00..+0xFFFFFF) and the MAC 00:80:19:0b:4a:3c
-		 * was NOT present anywhere in it.  The top bytes here
-		 * (+0xFFFFFA..+0xFFFFFF) are the format/byte-lane/sanity
-		 * fields (0xFFFFFE=0x5A, 0xFFFFFF=0xFF).  The MAC is not
-		 * stored in the declaration ROM on this card, so parsing
-		 * the decl-ROM directory (dnprobe.c walk) also cannot
-		 * find it.  Likely real homes: a page of the 16MB slot
-		 * window outside the decl-ROM box, or a serial EEPROM
-		 * reachable through the SONIC's EEPROM port.
-		 *
-		 * NOTE: the all-FF/all-00 fallback below is FUNCTIONALLY
-		 * SUFFICIENT for networking - it is loaded into CAM entry
-		 * 0 AND advertised in ARP replies, so the peer caches the
-		 * same address the SONIC matches.  It only breaks cases
-		 * where a peer expects the true burned-in MAC (e.g. a
-		 * static ARP entry for the real 00:80:19:0b:4a:3c).
-		 * FIXME: scan the slot window for the 00:80:19 OUI, or
-		 * drive the SONIC EEPROM port, to recover the true MAC.
-		 */
-		mac_off = DN_PROM_OFFSET;
-		if (mac_off + 6 > 0x1000000UL)	/* never leave the window */
-			mac_off = 0x1000000UL - 6;
-		bcopy(sc->base + mac_off, prom_addr, 6);
-
-		/* Check if MAC is valid (not all 0xFF or all 0x00) */
-		if ((prom_addr[0] == 0xFF && prom_addr[1] == 0xFF) ||
-		    (prom_addr[0] == 0x00 && prom_addr[1] == 0x00)) {
-			/* Fallback: generate a link-local address */
-			prom_addr[0] = 0x02;
-			prom_addr[1] = 0x00;
-			prom_addr[2] = 0x00;
-			prom_addr[3] = 0x00;
-			prom_addr[4] = 0x00;
-			prom_addr[5] = sc->slot;
-		}
-
-		bcopy(prom_addr, sc->dn_addr, 6);
-		localetheraddr(sc->dn_addr, NULL);
-
-		/*
-		 * Load the CAM through the CAM Descriptor Area (CDA) and
-		 * the LCAM command, exactly as Linux macsonic does.
-		 * Build the CDA in the descriptor region:
-		 *   entry i  -> { entry_ptr=i, CAP0, CAP1, CAP2 }  4 long words
-		 *   trailing -> CAM-enable word (only entry 0 enabled)
-		 * then program CDP/CDC and issue CR_LCAM so the SONIC DMs
-		 * the CDA and programs its on-chip CAM.  Without this the
-		 * CAM is empty and the SONIC rejects every unicast frame.
-		 */
-		{
-			unsigned short *cda = (unsigned short *)(desc +
-				DN_CDA_OFFSET);
-			unsigned int cda_phys = desc_phys + DN_CDA_OFFSET;
-
-			for (i = 0; i < DN_NUM_CAM; i++) {
-				/* Entry pointer: word index 1 (long word 0) */
-				cda[(i * (DN_CD_SIZE / 2)) + 1] = i;
-			}
-			/* CAP0/CAP1/CAP2: word indices 3,5,7 (long words 1,2,3) */
-			cda[3] = (prom_addr[0] << 8) | prom_addr[1];
-			cda[5] = (prom_addr[2] << 8) | prom_addr[3];
-			cda[7] = (prom_addr[4] << 8) | prom_addr[5];
-			/* CAM-enable word immediately after the last entry */
-			cda[(DN_NUM_CAM * (DN_CD_SIZE / 2)) + 1] = 0x0001;
-
-			DN_WRITE_REG(sc->sonic, SONIC_REG_CDP,
-				     cda_phys & 0xFFFF);
-			DN_WRITE_REG(sc->sonic, SONIC_REG_CDC, DN_NUM_CAM);
-			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_LCAM);
-			for (i = 0; i < 1000000; i++) {
-				if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) &
-				      CR_LCAM))
-					break;
-			}
-		}
-	}
-
-	/* Step 5: Initialize buffer management registers */
+	/*
+	 * Step 4: Initialize buffer management registers.
+	 *
+	 * These must be programmed BEFORE the LCAM command: the DP83934
+	 * forms the CAM descriptor address from (URRA << 16) | CDP
+	 * (datasheet 6.3.10), and RRRA needs RRP/RWP/RSA/REA already set.
+	 */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_UTDA, tda_phys >> 16);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CTDA, tda_phys & 0xFFFF);
 
@@ -464,6 +533,149 @@ dn_init_card(sc)
 	 * (EOBC = (RBSIZE>>1) - 2) for a 2048-byte RBA. */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_EOBC, DN_RBSIZE - 2);
 
+	/*
+	 * Step 5: Load the CAM with the MAC address from the PROM.
+	 *
+	 * NOTE: the DP83934 builds the CAM-descriptor address as
+	 * (URRA << 16) | CDP (datasheet 6.3.10), so URRA must be
+	 * programmed BEFORE the LCAM command.  Issuing LCAM while URRA
+	 * still holds its post-reset value makes the chip read the CAM
+	 * descriptors from the wrong 64KB page (physical 0x0000xxxx on
+	 * this box) and load garbage into the CAM.  That is why the
+	 * buffer-management registers were moved above this step: UTDA/
+	 * URDA/URRA are the "upper address" sources for every DMA pool.
+	 */
+	{
+		unsigned char prom_addr[6];
+		unsigned char raw[6], rev[6];
+		unsigned long mac_off;
+		int use_rev = 1;
+
+		/*
+		 * Read the burned-in MAC from the Dayna MAC PROM at
+		 * slot_base + DN_MAC_ROM_OFFSET (0xFFE004), the location
+		 * used by Linux macsonic.c / OpenBSD mac68k for Dayna
+		 * SONIC cards (DAYNA_SONIC_MAC_ADDR).  The MAC lives in
+		 * the 8KB PROM region at slot_base + 0xFFE000, just below
+		 * the declaration-ROM box.
+		 *
+		 * Storage format is card-dependent.  Empirically verified
+		 * on THIS card (docs/Slot9.ROM, a dump of slot_base +
+		 * 0xFFE000..0xFFFFFE): the six bytes at 0xFFE004 are the
+		 * cleartext MAC 00 80 19 0b 4a 3c -- NOT bit-reversed.
+		 * Some other Mac ethernet cards DO store the MAC bit
+		 * reversed (each byte reversed, LSB first -- A/UX FAQ:
+		 * "H/W ethernet address is burned in bitwise reverse on
+		 * ... Ethernet NB card"; for 00:80:19:0b:4a:3c that form
+		 * is the raw byte sequence 00:01:98:d0:52:3c).  So the
+		 * driver builds both candidate forms and selects the one
+		 * whose OUI is the Dayna OUI (else the plausible unicast).
+		 *
+		 * Clamp the probe so a 6-byte read can never cross the top
+		 * of the 16MB slot window into the next (unmapped) slot,
+		 * which would fault and panic the kernel.
+		 *
+		 * The old code read slot_base + 0xFFFFFC, which is the
+		 * declaration-ROM format/sanity byte (0x5A at 0xFFFFFE),
+		 * not the MAC -- hence the bogus address.  The declaration
+		 * ROM box (+0xFFFF00..+0xFFFFFF) does not contain the MAC.
+		 */
+		mac_off = DN_MAC_ROM_OFFSET;
+		if (mac_off + 6 > 0x1000000UL)	/* never leave the window */
+			mac_off = 0x1000000UL - 6;
+		bcopy(sc->base + mac_off, raw, 6);
+		for (i = 0; i < 6; i++)
+			rev[i] = dn_bit_reverse_byte(raw[i]);
+
+		/*
+		 * Pick the candidate whose OUI is the known Dayna OUI
+		 * 00:80:19; otherwise pick whichever looks like a
+		 * plausible unicast MAC (byte0 has the group bit clear
+		 * and is not all-FF/all-00).  Prefer the bit-reversed
+		 * form on ties (the macsonic/OpenBSD convention).
+		 */
+		if (raw[0] == 0x00 && raw[1] == 0x80 && raw[2] == 0x19)
+			use_rev = 0;
+		else if (rev[0] == 0x00 && rev[1] == 0x80 && rev[2] == 0x19)
+			use_rev = 1;
+		else if (((raw[0] & 0x01) == 0) &&
+			 (raw[0] != 0xFF || raw[1] != 0xFF) &&
+			 (raw[0] != 0x00 || raw[1] != 0x00))
+			use_rev = 0;
+		else if (((rev[0] & 0x01) == 0) &&
+			 (rev[0] != 0xFF || rev[1] != 0xFF) &&
+			 (rev[0] != 0x00 || rev[1] != 0x00))
+			use_rev = 1;
+		else {
+			/* Fallback: generate a link-local address */
+			rev[0] = 0x02;
+			rev[1] = 0x00;
+			rev[2] = 0x00;
+			rev[3] = 0x00;
+			rev[4] = 0x00;
+			rev[5] = sc->slot;
+			use_rev = 1;
+		}
+		if (use_rev) {
+			bcopy(rev, prom_addr, 6);
+		} else {
+			bcopy(raw, prom_addr, 6);
+		}
+		bcopy(prom_addr, sc->dn_addr, 6);
+
+		/*
+		 * NOTE: no localetheraddr() here.  That 4.3BSD routine is
+		 * a userland /etc/ethers name-lookup utility; calling it
+		 * from the kernel does vnode I/O from a hardware init path
+		 * and is a prime suspect for the panic: vn_rele seen on
+		 * boot after the memreg_alloc change.
+		 */
+
+		/*
+		 * Load the CAM through the CAM Descriptor Area (CDA) and
+		 * the LCAM command, exactly as Linux macsonic does.
+		 * Build the CDA in the descriptor region:
+		 *   entry i  -> { entry_ptr=i, CAP0, CAP1, CAP2 }  4 long words
+		 *   trailing -> CAM-enable word (only entry 0 enabled)
+		 * then program CDP/CDC and issue CR_LCAM so the SONIC DMs
+		 * the CDA and programs its on-chip CAM.  Without this the
+		 * CAM is empty and the SONIC rejects every unicast frame.
+		 */
+		{
+			unsigned short *cda = (unsigned short *)(desc +
+				DN_CDA_OFFSET);
+			unsigned int cda_phys = desc_phys + DN_CDA_OFFSET;
+
+			for (i = 0; i < DN_NUM_CAM; i++) {
+				/* Entry pointer: word index 1 (long word 0) */
+				cda[(i * (DN_CD_SIZE / 2)) + 1] = i;
+			}
+			/* CAP0/CAP1/CAP2: word indices 3,5,7 (long words 1,2,3).
+			 * Octets are swapped within each 16-bit port, exactly
+			 * as Linux macsonic writes CAM descriptors
+			 * (CAP0 = addr1<<8|addr0, CAP1 = addr3<<8|addr2,
+			 *  CAP2 = addr5<<8|addr4). */
+			cda[3] = (prom_addr[1] << 8) | prom_addr[0];
+			cda[5] = (prom_addr[3] << 8) | prom_addr[2];
+			cda[7] = (prom_addr[5] << 8) | prom_addr[4];
+			/* CAM-enable word immediately after the last entry */
+			cda[(DN_NUM_CAM * (DN_CD_SIZE / 2)) + 1] = 0x0001;
+
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CDP,
+				     cda_phys & 0xFFFF);
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CDC, DN_NUM_CAM);
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_LCAM);
+			for (i = 0; i < 1000000; i++) {
+				if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) &
+				      CR_LCAM))
+					break;
+			}
+			printf("dn%d: LCAM %s (CR=0x%04x)\n", sc->unit,
+			       (i < 1000000) ? "ok" : "TIMEOUT",
+			       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
+		}
+	}
+
 	/* Step 6: Issue RRRA command to load first resource entries.
 	 * Poll for completion with a bounded retry so a non-responding
 	 * card can never leave the kernel spinning forever. */
@@ -472,6 +684,9 @@ dn_init_card(sc)
 		if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) & CR_RRRA))
 			break;
 	}
+	printf("dn%d: RRRA %s (CR=0x%04x)\n", sc->unit,
+	       (i < 1000000) ? "ok" : "TIMEOUT",
+	       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
 
 	/*
 	 * Step 7: Set up receive/transmit control and interrupts.
@@ -496,10 +711,21 @@ dn_init_card(sc)
 	/* Step 8: Enable receiver and start the timer */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RXEN | CR_STR);
 
+	/* Diagnostic: a fresh build must show RWP != RRP (and RWP != RSA).
+	 * The old stalled build programmed RWP == RRP == RSA, so RRP==RWP
+	 * here means the running kernel is stale, not the source. */
+	printf("dn%d: ring RSA=0x%04x REA=0x%04x RRP=0x%04x RWP=0x%04x\n",
+	       sc->unit,
+	       DN_READ_REG(sc->sonic, SONIC_REG_RSA),
+	       DN_READ_REG(sc->sonic, SONIC_REG_REA),
+	       DN_READ_REG(sc->sonic, SONIC_REG_RRP),
+	       DN_READ_REG(sc->sonic, SONIC_REG_RWP));
+
 	sc->tx_next = 0;
 	sc->tx_active = 0;
 	sc->rx_next = 0;
 	sc->rr_next = 0;
+	sc->eol_rx = DN_NUM_RDS - 1;	/* init left EOL on the last RDA */
 }
 
 /***********************************************************************
@@ -588,6 +814,7 @@ gotheader:
 	if (IF_QFULL(&ifp->if_snd)) {
 		IF_DROP(&ifp->if_snd);
 		splx(s);
+		error = ENOBUFS;
 		goto bad;
 	}
 	IF_ENQUEUE(&ifp->if_snd, m);
@@ -709,9 +936,11 @@ dn_start(unit)
 
 	sc->tx_active = 1;
 
-	/* Point CTDA to the descriptor and issue transmit command */
+	/* Point CTDA to the descriptor and issue transmit command.
+	 * The upper 16 bits of the address come from UTDA, which was
+	 * programmed once at init from the ring's physical base, so only
+	 * the low half is needed here. */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CTDA, tda_entry_phys & 0xFFFF);
-	DN_WRITE_REG(sc->sonic, SONIC_REG_TTDA, tda_entry_phys & 0xFFFF);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_TXP);
 
 	sc->tx_next = (entry + 1) % DN_NUM_TDS;
@@ -742,6 +971,56 @@ dn_tx_copy(sc, m, buf)
 }
 
 /***********************************************************************
+ * Complete a finished transmit, if any, and start the next queued packet.
+ *
+ * We deliberately do NOT rely solely on the TXDN interrupt.  dnint()
+ * writes the whole ISR back with write-to-clear at its very end, so a
+ * TXDN that is raised *while* that same interrupt is busy draining a
+ * burst of received packets gets cleared without ever being serviced.
+ * That leaves tx_active stuck at 1 and dn_start() then returns
+ * immediately for the rest of time, so every subsequent packet is
+ * silently dropped (Oerrs stays 0).  Polling the transmit descriptor's
+ * status word instead makes completion detection self-healing: any
+ * interrupt (and RX is very frequent here) reaps a finished TX.
+ *
+ * Returns 1 if a transmit was completed/reaped.
+ */
+INTERNAL int
+dn_tx_pump(sc)
+	struct dn_softc *sc;
+{
+	unsigned char *desc = sc->desc_base;
+	unsigned short *tda;
+	unsigned short status;
+	int entry, reaped = 0;
+
+	if (sc->tx_active) {
+		entry = (sc->tx_next - 1 + DN_NUM_TDS) % DN_NUM_TDS;
+		tda = (unsigned short *)(desc + DN_TDA_OFFSET +
+			(entry * DN_TD_SIZE));
+
+		/* The SONIC leaves status 0 until the frame is on the wire
+		 * (then sets PTX, or EXC/FU on error). */
+		status = tda[DN_TD_STATUS];
+		if (status == 0)
+			return 0;
+
+		if (status & (TCR_EXC | TCR_FU)) {
+			sc->dn_if.if_oerrors++;
+		} else {
+			sc->dn_if.if_opackets++;
+		}
+		sc->tx_active = 0;
+		reaped = 1;
+	}
+
+	if (sc->dn_if.if_snd.ifq_head)
+		dn_start(sc->unit);
+
+	return reaped;
+}
+
+/***********************************************************************
  * Interrupt Service Routine
  ***********************************************************************/
 void
@@ -763,31 +1042,11 @@ dnint(args)
 	/* Read interrupt status */
 	isr = DN_READ_REG(sc->sonic, SONIC_REG_ISR);
 
-	/* Handle transmit done */
-	if (isr & ISR_TXDN) {
-		unsigned char *desc = sc->desc_base;
-		int entry;
-		unsigned short status;
-
-		/* Find the TDA entry that was just transmitted */
-		entry = (sc->tx_next - 1 + DN_NUM_TDS) % DN_NUM_TDS;
-		status = ((unsigned short *)(desc + DN_TDA_OFFSET +
-			  (entry * DN_TD_SIZE)))[DN_TD_STATUS];
-
-		if (status & TCR_EXC) {
-			sc->dn_if.if_oerrors++;
-		} else if (status & TCR_FU) {
-			sc->dn_if.if_oerrors++;
-		} else {
-			sc->dn_if.if_opackets++;
-		}
-
-		sc->tx_active = 0;
-
-		/* Dequeue and send next packet */
-		if (sc->dn_if.if_snd.ifq_head)
-			dn_start(sc->unit);
-	}
+	/* Handle transmit done.  Delegated to the pump so the exact same
+	 * (self-healing) completion path is used by the interrupt and by
+	 * the safety net below. */
+	if (isr & ISR_TXDN)
+		dn_tx_pump(sc);
 
 	/* Handle received packets */
 	if (isr & ISR_PKTRX) {
@@ -828,6 +1087,13 @@ dnint(args)
 	/* Clear all handled interrupts */
 	if (isr)
 		DN_WRITE_REG(sc->sonic, SONIC_REG_ISR, isr & ISR_ALL_INTS);
+
+	/* Safety net: the write-to-clear above can swallow a TXDN that was
+	 * raised while we were draining the RX burst.  Reap any finished
+	 * transmit by polling the descriptor, and keep the TX queue moving.
+	 * RX is frequent on this link, so a stuck tx_active self-heals on
+	 * the very next packet. */
+	dn_tx_pump(sc);
 }
 
 /***********************************************************************
@@ -920,29 +1186,27 @@ dn_rpkt(sc)
 	}
 
 release:
-	/* Return this descriptor's buffer to the RRA */
+	/*
+	 * Return the consumed receive resource to the SONIC by advancing
+	 * RWP by one slot.  The receive buffers are static (dn_init filled
+	 * every RRA entry and dn_rx_copy already copied the packet out),
+	 * so no buffer address needs rewriting; we only keep the write
+	 * pointer moving so the SONIC always has a non-empty pool of
+	 * resources.  This keeps RWP = RRP-1 (DN_NUM_RRS-1 resources in
+	 * the SONIC's hands) rather than RWP == RRP, which the datasheet
+	 * describes as "buffers exhausted" (RBE).
+	 */
 	{
-		int rr_entry = sc->rr_next;
-		unsigned short *rra;
 		unsigned int rra_phys = sc->desc_base_phys + DN_RRA_OFFSET;
-		unsigned int buf_phys = sc->desc_base_phys + DN_RB_OFFSET +
-			(rx_entry * DN_RBSIZE * 2);
+		int entry = (((DN_READ_REG(sc->sonic, SONIC_REG_RWP) & 0xFFFF) -
+			     (rra_phys & 0xFFFF)) / DN_RR_SIZE) % DN_NUM_RRS;
 
-		rra = (unsigned short *)(sc->desc_base + DN_RRA_OFFSET +
-			(rr_entry * DN_RR_SIZE));
-		rra[DN_RR_BUFPTR_L] = buf_phys & 0xFFFF;
-		rra[DN_RR_BUFPTR_H] = buf_phys >> 16;
-		rra[DN_RR_BUFSIZE_L] = DN_RBSIZE;
-		rra[DN_RR_BUFSIZE_H] = 0;
-
-		/* Advance RRA write pointer */
-		rr_entry = (rr_entry + 1) % DN_NUM_RRS;
+		entry = (entry + 1) % DN_NUM_RRS;
 		DN_WRITE_REG(sc->sonic, SONIC_REG_RWP,
-			     (rra_phys + (rr_entry * DN_RR_SIZE)) & 0xFFFF);
-		sc->rr_next = rr_entry;
+			     (rra_phys + (entry * DN_RR_SIZE)) & 0xFFFF);
 	}
 
-	/* Re-link RDA and advance */
+	/* Re-link RDA, move the EOL flag behind the SONIC, and advance */
 	{
 		int next_rx = (rx_entry + 1) % DN_NUM_RDS;
 		unsigned int next_rda_phys = sc->desc_base_phys +
@@ -951,11 +1215,27 @@ release:
 		rda[DN_RD_STATUS] = 0;				/* clear status */
 		rda[DN_RD_INUSE] = 1;			/* return to the SONIC */
 		rda[DN_RD_LINK] = next_rda_phys & 0xFFFF;	/* link to next */
-		/* Mark EOL if we wrapped */
-		if (next_rx == 0)
-			rda[DN_RD_LINK] |= 0x0001;
-		else
-			rda[DN_RD_LINK] &= ~0x0001;
+
+		/*
+		 * Move the End-Of-List flag onto the descriptor the SONIC
+		 * just finished with (just behind its read pointer) and
+		 * clear it from where it used to be.  The earlier code left
+		 * EOL permanently on the ring wrap (last RDA); the SONIC
+		 * then finds EOL == 1, appends no further descriptors and
+		 * ceases reception after exactly DN_NUM_RDS packets (the
+		 * observed stall at Ipkts=8).  Linux macsonic chases EOL
+		 * with the read pointer the same way, so the SONIC never
+		 * actually reaches it.
+		 */
+		if (rx_entry != sc->eol_rx) {
+			unsigned short *old_eol =
+				(unsigned short *)(desc + DN_RDA_OFFSET +
+					(sc->eol_rx * DN_RD_SIZE));
+
+			rda[DN_RD_LINK] |= 0x0001;		/* EOL here */
+			old_eol[DN_RD_LINK] &= ~0x0001;		/* clear there */
+			sc->eol_rx = rx_entry;
+		}
 
 		sc->rx_next = next_rx;
 	}
@@ -991,6 +1271,48 @@ dn_rx_copy(sc)
 	{
 		unsigned int buf_phys = (rda[DN_RD_PKTPTR_H] << 16) |
 			rda[DN_RD_PKTPTR_L];
+
+		/*
+		 * Safety bound: the packet pointer must land inside THIS
+		 * card's descriptor/buffer region.  If the SONIC ever
+		 * completes a descriptor with a wild pkt_ptr (e.g. a
+		 * mis-read receive resource), consuming it would make the
+		 * CPU bus-error on an unmapped address and panic the kernel
+		 * ("Kernel bus error vaddr=0x788400.." seen on boot).  Drop
+		 * such descriptors instead and let dn_rpkt re-arm them.
+		 */
+		if (buf_phys < sc->desc_base_phys ||
+		    buf_phys - sc->desc_base_phys > DN_DESC_SIZE - len) {
+			static int dn_wild_printed;
+
+			if (dn_wild_printed < 4 && sc->sonic) {
+				printf("dn%d: wild pkt_ptr 0x%x len 0x%x "
+				       "rda(st=0x%04X ln=0x%04X p0=0x%04X "
+				       "p1=0x%04X sq=0x%04X iu=0x%04X) "
+				       "(ISR=0x%04X CRDA=0x%04X CRBA0=0x%04X "
+				       "CRBA1=0x%04X RBWC0=0x%04X RBWC1=0x%04X "
+				       "RRP=0x%04X RWP=0x%04X TRBA0=0x%04X "
+				       "TRBA1=0x%04X LLFA=0x%04X RSC=0x%04X)\n",
+				       sc->unit, buf_phys, (unsigned)len,
+				       rda[DN_RD_STATUS], rda[DN_RD_PKTLEN],
+				       rda[DN_RD_PKTPTR_L], rda[DN_RD_PKTPTR_H],
+				       rda[DN_RD_SEQNO], rda[DN_RD_INUSE],
+				       DN_READ_REG(sc->sonic, SONIC_REG_ISR),
+				       DN_READ_REG(sc->sonic, SONIC_REG_CRDA),
+				       DN_READ_REG(sc->sonic, SONIC_REG_CRBA0),
+				       DN_READ_REG(sc->sonic, SONIC_REG_CRBA1),
+				       DN_READ_REG(sc->sonic, SONIC_REG_RBWC0),
+				       DN_READ_REG(sc->sonic, SONIC_REG_RBWC1),
+				       DN_READ_REG(sc->sonic, SONIC_REG_RRP),
+				       DN_READ_REG(sc->sonic, SONIC_REG_RWP),
+				       DN_READ_REG(sc->sonic, SONIC_REG_TRBA0),
+				       DN_READ_REG(sc->sonic, SONIC_REG_TRBA1),
+				       DN_READ_REG(sc->sonic, SONIC_REG_LLFA),
+				       DN_READ_REG(sc->sonic, SONIC_REG_RSC));
+				dn_wild_printed++;
+			}
+			return NULL;
+		}
 		buf = sc->desc_base + (buf_phys - sc->desc_base_phys);
 	}
 
@@ -1015,8 +1337,8 @@ dn_rx_copy(sc)
 			return NULL;
 		}
 		chunk = len;
-		if (chunk > MCLBYTES / 2)
-			chunk = MCLBYTES / 2;
+		if (chunk > MLEN)
+			chunk = MLEN;
 		m->m_len = chunk;
 		mp->m_next = m;
 		mp = m;
@@ -1063,9 +1385,15 @@ dn_ioctl(ifp, cmd, data)
 				dn_init(ifp->if_unit);
 		} else {
 			ifp->if_flags &= ~IFF_RUNNING;
-			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RXDIS |
-				     (DN_READ_REG(sc->sonic, SONIC_REG_CR) &
-				      0xFF00));
+			/*
+			 * Only RXDIS should be issued.  Do NOT read-modify-
+			 * write the high byte of CR: bits 15-10 must be 0, and
+			 * bits 8/9 are RRRA/LCAM.  Re-asserting RRRA here is
+			 * explicitly called out by the DP83934 manual as
+			 * causing "improper receive operation", and LCAM would
+			 * reload the CAM.
+			 */
+			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RXDIS);
 		}
 		if (!(ifp->if_flags & IFF_NOTRAILERS))
 			ifp->if_flags |= IFF_NOTRAILERS;

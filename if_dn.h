@@ -37,6 +37,27 @@
 #define DN_N_SONIC_CANDIDATES     1
 
 #define DN_PROM_OFFSET        0xFFFFFC
+/*
+ * Dayna MAC PROM location, per Linux macsonic.c / OpenBSD mac68k
+ * (DAYNA_SONIC_MAC_ADDR 0xffe004).  The MAC sits in the 8KB PROM/ROM
+ * region at slot_base + 0xFFE000, just below the declaration-ROM box
+ * (+0xFFFF00..+0xFFFFFF, which does NOT hold the MAC).
+ *
+ * Storage format is card-dependent.  Empirically verified on THIS card
+ * via docs/Slot9.ROM (dump of slot_base + 0xFFE000..0xFFFFFE): the six
+ * bytes at 0xFFE004 are CLEARTEXT, 00 80 19 0b 4a 3c -- NOT bit
+ * reversed.  Some other Mac Ethernet cards store the MAC bit-reversed
+ * (each byte reversed, LSB first; A/UX FAQ: "H/W ethernet address is
+ * burned in bitwise reverse on ... Ethernet NB card"), so dn_init()
+ * reads both the raw and the bit-reversed forms and picks the one whose
+ * OUI is the Dayna OUI 00:80:19 (or which otherwise looks like a
+ * plausible unicast MAC).
+ */
+#define DN_MAC_ROM_OFFSET     0xFFE004
+
+/* Top of usable physical RAM on this SE/30 (64MB, "total memory size:
+ * 67108864" at boot); driver sanity bound for DMA target addresses. */
+#define DN_MAX_RAM_ADDR       0x04000000L
 
 #define DN_REGISTER_STRIDE    4
 
@@ -177,6 +198,7 @@ struct dn_softc {
 	/* Receive state */
 	volatile int rx_next;			/* next RDA entry to process */
 	volatile int rr_next;			/* next RRA entry to hand to SONIC */
+	volatile int eol_rx;			/* RDA entry holding the EOL flag */
 
 	/* Multicast reference counts */
 	unsigned char mcast_refcount[64];
