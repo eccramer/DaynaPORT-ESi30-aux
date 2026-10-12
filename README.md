@@ -12,6 +12,7 @@ To build and install the driver, copy the contents of the repository onto your M
 make clean
 su
 make install
+newunix dn
 make autoconfig
 reboot
 ```
@@ -32,7 +33,7 @@ This will remove the scripts and driver, and re-run autoconfig to recompile the 
 
 ## AI Use Disclosure and Author's Methodology
 
-OpenCode's big-pickle model was used extensively in the reverse engineering of the card, creating tools for RE and debugging the driver, the writing of the driver code. This README.md was written entirely by me with no use of LLMs.
+OpenCode's big-pickle model was used extensively in the reverse engineering of the card, creating tools for RE and debugging the driver, and the writing of the driver code. This README.md was written entirely by me with no use of LLMs.
 
 I set out on this project originally to learn how to better use LLMs for coding and reverse engineering. I am a professional software engineer with 13+ years of experience but I've never really had an opportunity in my job to take part in reverse-engineering hardware or writing device drivers. I figured that this is an opportunity for me to learn some things about RE, device drivers, effectively using LLMs for coding, and to determine for myself if "AI" is useful as a learning tool instead of just "insert prompt, receive driver". 
 
@@ -41,6 +42,8 @@ I have a lot of personal reservations about "Generative AI" and Large Language M
 Now that I'm on the other side of this project, I definitely feel like I have a better understanding of using LLMs and their capabilities, especially when applied to reverse-engineering (retro)hardware. I remain skeptical of their ROI at their true cost. But I do see now that these statistical models can be extremely useful when operated by a skilled engineer. The environment impact and appropriation of others work are still issues that give me pause in using these tools.
 
 ## References
+
+[rhalkyard/SEthernet-AUX](https://github.com/rhalkyard/SEthernet-AUX) AUX driver for modern SE/30 Ethernet card.
 
 [DP83934CVUL-20/25 MHz SONIC-T Datasheet](https://archive.org/details/dp-83934)
 

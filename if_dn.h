@@ -18,23 +18,14 @@
  *   register_address = sonic_base + (register_number * DN_REGISTER_STRIDE)
  *
  * CRITICAL ACCESS-WIDTH FACT: on this card ONLY 32-bit accesses reach
- * the SONIC.  A 16-bit access (the classic driver approach) is not
- * decoded and returns garbage (here 0x0285) instead of register data.
- * Consequently DN_READ_REG/DN_WRITE_REG operate on 32-bit words at
+ * the SONIC. DN_READ_REG/DN_WRITE_REG operate on 32-bit words at
  * base + reg*4 and use the low halfword, where the 16-bit register
  * value lives (upper halfword is tri-stated / floating).
- *
- * dn_probe() tries the candidate bases in dn_sonic_offsets[] (if_dn.c)
- * and keeps the first whose Silicon Revision register (0x0101 for the
- * DP83934) matches.  The candidates lie entirely inside the slot's
- * own 16MB window, so a miss fails cleanly instead of faulting into
- * the next (unmapped) slot's space.
  */
 #define DN_SLOT_BASE(slot)     ((unsigned char *)				\
 				(0xf0000000 + ((slot) << 24)))
 
-#define DN_SONIC_CANDIDATE_BASES  { 0x800 }
-#define DN_N_SONIC_CANDIDATES     1
+#define DN_SONIC_BASE         0x800
 
 #define DN_PROM_OFFSET        0xFFFFFC
 /*
@@ -42,22 +33,8 @@
  * (DAYNA_SONIC_MAC_ADDR 0xffe004).  The MAC sits in the 8KB PROM/ROM
  * region at slot_base + 0xFFE000, just below the declaration-ROM box
  * (+0xFFFF00..+0xFFFFFF, which does NOT hold the MAC).
- *
- * Storage format is card-dependent.  Empirically verified on THIS card
- * via docs/Slot9.ROM (dump of slot_base + 0xFFE000..0xFFFFFE): the six
- * bytes at 0xFFE004 are CLEARTEXT, 00 80 19 0b 4a 3c -- NOT bit
- * reversed.  Some other Mac Ethernet cards store the MAC bit-reversed
- * (each byte reversed, LSB first; A/UX FAQ: "H/W ethernet address is
- * burned in bitwise reverse on ... Ethernet NB card"), so dn_init()
- * reads both the raw and the bit-reversed forms and picks the one whose
- * OUI is the Dayna OUI 00:80:19 (or which otherwise looks like a
- * plausible unicast MAC).
  */
 #define DN_MAC_ROM_OFFSET     0xFFE004
-
-/* Top of usable physical RAM on this SE/30 (64MB, "total memory size:
- * 67108864" at boot); driver sanity bound for DMA target addresses. */
-#define DN_MAX_RAM_ADDR       0x04000000L
 
 #define DN_REGISTER_STRIDE    4
 

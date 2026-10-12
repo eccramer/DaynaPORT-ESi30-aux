@@ -13,7 +13,7 @@
 #   clobber   - Remove all generated files.
 ###############################################################################
 
-VERSION= 	1.0.0
+VERSION= 	1.0.2
 
 OBJS=		if_dn.o
 

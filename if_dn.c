@@ -173,17 +173,18 @@ int
 dn_probe(ui)
 	struct uba_device *ui;
 {
-	static int sonic_offsets[] = DN_SONIC_CANDIDATE_BASES;
 	struct dn_softc *sc = &dn_softc[ui->ui_unit];
 	unsigned char *slot_base, *sonic_base;
 	unsigned short rev;
 	int i;
 
+    /* Check if we have any E/Si30 cards installed, if not, bail */
 	if (ui->ui_unit >= dncnt || ui->ui_unit >= N_DN)
 		return 0;
 
+    /* Probe the slot with iocheck */
 	slot_base = DN_SLOT_BASE(dnaddr[ui->ui_unit]);
-	printf("dn%d: probing slot %x at %x\n",
+	printf("dn%d: probing slot 0x%x at 0x%x\n",
 	       ui->ui_unit, dnaddr[ui->ui_unit],
 	       (unsigned int)slot_base);
 	if (iocheck(slot_base) == 0) {
@@ -192,40 +193,28 @@ dn_probe(ui)
 		return 0;
 	}
 
+    /* Set base address and slot address (should always be 0x9 on SE/30) */
 	sc->base = slot_base;
 	sc->slot = dnaddr[ui->ui_unit];
 	sc->unit = ui->ui_unit;
 	sc->sonic = NULL;
 
-	/*
-	 * Locate the SONIC register file.  It lives at the top of the
-	 * slot window just below the PROM, but its exact alignment
-	 * varies.  Identification uses READ-ONLY accesses of the
-	 * Silicon Revision register, whose value is fixed by the chip
-	 * family (DP83934: 0x0100/0x0101, DP83932: 0x0004/0x0006).
-	 * Every candidate lies inside this slot's own 16MB window, so
-	 * a wrong guess fails cleanly instead of bus-erroring into
-	 * the next slot.
-	 */
-	sonic_base = NULL;
-	for (i = 0; i < DN_N_SONIC_CANDIDATES; i++) {
-		sonic_base = slot_base + sonic_offsets[i];
-		rev = DN_READ_REG(sonic_base, SONIC_REG_SR);
-		printf("dn%d: probe SR at %x -> %04x\n",
-		       ui->ui_unit,
-		       (unsigned int)(sonic_base - slot_base), rev);
-		if (rev == 0x0100 || rev == 0x0101 ||
-		    rev == 0x0004 || rev == 0x0006)
-			break;
-		sonic_base = NULL;
-	}
-	if (sonic_base == NULL) {
-		printf("dn%d: no SONIC found in slot %x\n",
+    /* Confirm we've found a SONIC-T by checking silicon revision register */
+    sonic_base = slot_base + DN_SONIC_BASE;
+    rev = DN_READ_REG(sonic_base, SONIC_REG_SR);
+
+	printf("dn%d: probe SR at %x -> %x\n",
+	    ui->ui_unit,
+		(unsigned int)(sonic_base - slot_base), rev);
+
+    if (rev != 0x0101 && rev != 0x0100) {
+		printf("dn%d: no SONIC-T found in slot 0x%X\n",
 		       ui->ui_unit, sc->slot);
 		sc->base = NULL;
 		return 0;
-	}
-	sc->sonic = sonic_base;
+    }
+
+    sc->sonic = sonic_base;
 
 	/* Apply software reset */
 	DN_WRITE_REG(sonic_base, SONIC_REG_CR, CR_RST);
@@ -239,7 +228,7 @@ dn_probe(ui)
 }
 
 /***********************************************************************
- * Attach
+ * Attach - shamelessly stolen from rhalkyard SEthernet-AUX
  ***********************************************************************/
 int
 dn_attach(ui)
@@ -259,13 +248,8 @@ dn_attach(ui)
 	if_attach(ifp);
 
 	ensw[0].pr_output = ren_output;
+    bzero(sc->mcast_refcount, 64);
 
-	/*
-	 * NOTE: do NOT bzero(sc, ...) here.  ifp points inside sc and
-	 * has just been linked into the global ifnet list -- wiping
-	 * the softc after if_attach() destroys the registration and
-	 * leaves dn0 invisible to ifconfig.
-	 */
 	return 0;
 }
 
@@ -280,6 +264,7 @@ dn_init(unit)
 	struct ifnet *ifp = &sc->dn_if;
 	int s;
 
+    /* Bail out if no address configred for NIC */
 	if (ifp->if_addrlist == NULL)
 		return -1;
 
@@ -334,8 +319,6 @@ dn_init(unit)
 
 		if (ring_va + DN_DESC_SIZE >
 		    (unsigned int)kmem_base + DN_DESC_SIZE + DN_ALLOC_SLACK)
-			fail = 1;
-		if (ring_phys + DN_DESC_SIZE > DN_MAX_RAM_ADDR)
 			fail = 1;
 		if ((ring_phys & 0xFFFF) != 0)
 			fail = 1;
@@ -412,6 +395,7 @@ INTERNAL void
 dn_init_card(sc)
 	struct dn_softc *sc;
 {
+    unsigned char prom_addr[6];
 	unsigned char *desc = sc->desc_base;
 	unsigned int desc_phys = sc->desc_base_phys;
 	unsigned int tda_phys, rda_phys, rra_phys;
@@ -420,20 +404,31 @@ dn_init_card(sc)
 	/* Step 1: Put the SONIC in software reset.  The DCR/DCR2
 	 * registers can ONLY be written while the chip is in reset
 	 * mode (RST bit in CR set); writes made in normal mode are
-	 * silently ignored (DP83934 datasheet, DCR note).  Hold reset
-	 * through the DCR configuration below, then clear it. */
+	 * silently ignored (DP83934 datasheet, Section 6.0
+     * Status/Control register table, Note 3).  Hold reset
+	 * through the DCR configuration below, then clear it.
+     * */
+    DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RST);
 
-	/* Step 2: Configure DCR for the SE/30 PDS (32-bit external bus).
+    /* Step 2: Configure DCR for the SE/30 PDS (32-bit external bus).
 	 * Mirrors the authoritative Linux macsonic init for a 32-bit
 	 * Mac SONIC-T: External Bus Enable + Block Mode + RFT1/TFT0
 	 * thresholds + 32-bit Data Width.  DCR2 must be written back
 	 * afterwards to restore the extended programmable-output bits
-	 * that are otherwise lost at hardware reset. */
-	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RST);
+	 * that are otherwise lost at hardware reset.
+     *
+     * We set the following options:
+     * DCR_EXBUS:   Extended Bus Mode
+     * DCR_DW32:    32bit Data Bus Width
+     * DCR_BMS:     Block Mode Select Enabled
+     * DCR_RTF1:    64 byte Receive FIFO Threshhold
+     * DCR_TFT0:    32 byte Transmit FIFO Threshhold
+     * */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_DCR,
 		     DCR_EXBUS | DCR_DW32 | DCR_BMS | DCR_RFT1 | DCR_TFT0);
 	DN_WRITE_REG(sc->sonic, SONIC_REG_DCR2, 0);
-	/*
+
+    /*
 	 * Exit reset.  Per the datasheet, clearing RST is itself a
 	 * command: two writes are required to issue a CR command when
 	 * RST is set -- one to clear RST, one to issue the command.
@@ -442,7 +437,7 @@ dn_init_card(sc)
 	 * RXEN (bits 8/9/3) with the correct low-half CR encoding.
 	 */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_CR);
-	printf("dn%d: CR after reset=0x%04x DCR=0x%04x\n", sc->unit,
+	printf("dn%d: CR after reset=0x%x DCR=0x%x\n", sc->unit,
 	       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF,
 	       DN_READ_REG(sc->sonic, SONIC_REG_DCR) & 0xFFFF);
 
@@ -546,90 +541,11 @@ dn_init_card(sc)
 	 * URDA/URRA are the "upper address" sources for every DMA pool.
 	 */
 	{
-		unsigned char prom_addr[6];
-		unsigned char raw[6], rev[6];
-		unsigned long mac_off;
-		int use_rev = 1;
-
 		/*
 		 * Read the burned-in MAC from the Dayna MAC PROM at
-		 * slot_base + DN_MAC_ROM_OFFSET (0xFFE004), the location
-		 * used by Linux macsonic.c / OpenBSD mac68k for Dayna
-		 * SONIC cards (DAYNA_SONIC_MAC_ADDR).  The MAC lives in
-		 * the 8KB PROM region at slot_base + 0xFFE000, just below
-		 * the declaration-ROM box.
-		 *
-		 * Storage format is card-dependent.  Empirically verified
-		 * on THIS card (docs/Slot9.ROM, a dump of slot_base +
-		 * 0xFFE000..0xFFFFFE): the six bytes at 0xFFE004 are the
-		 * cleartext MAC 00 80 19 0b 4a 3c -- NOT bit-reversed.
-		 * Some other Mac ethernet cards DO store the MAC bit
-		 * reversed (each byte reversed, LSB first -- A/UX FAQ:
-		 * "H/W ethernet address is burned in bitwise reverse on
-		 * ... Ethernet NB card"; for 00:80:19:0b:4a:3c that form
-		 * is the raw byte sequence 00:01:98:d0:52:3c).  So the
-		 * driver builds both candidate forms and selects the one
-		 * whose OUI is the Dayna OUI (else the plausible unicast).
-		 *
-		 * Clamp the probe so a 6-byte read can never cross the top
-		 * of the 16MB slot window into the next (unmapped) slot,
-		 * which would fault and panic the kernel.
-		 *
-		 * The old code read slot_base + 0xFFFFFC, which is the
-		 * declaration-ROM format/sanity byte (0x5A at 0xFFFFFE),
-		 * not the MAC -- hence the bogus address.  The declaration
-		 * ROM box (+0xFFFF00..+0xFFFFFF) does not contain the MAC.
+		 * slot_base + DN_MAC_ROM_OFFSET (0xFFE004)
 		 */
-		mac_off = DN_MAC_ROM_OFFSET;
-		if (mac_off + 6 > 0x1000000UL)	/* never leave the window */
-			mac_off = 0x1000000UL - 6;
-		bcopy(sc->base + mac_off, raw, 6);
-		for (i = 0; i < 6; i++)
-			rev[i] = dn_bit_reverse_byte(raw[i]);
-
-		/*
-		 * Pick the candidate whose OUI is the known Dayna OUI
-		 * 00:80:19; otherwise pick whichever looks like a
-		 * plausible unicast MAC (byte0 has the group bit clear
-		 * and is not all-FF/all-00).  Prefer the bit-reversed
-		 * form on ties (the macsonic/OpenBSD convention).
-		 */
-		if (raw[0] == 0x00 && raw[1] == 0x80 && raw[2] == 0x19)
-			use_rev = 0;
-		else if (rev[0] == 0x00 && rev[1] == 0x80 && rev[2] == 0x19)
-			use_rev = 1;
-		else if (((raw[0] & 0x01) == 0) &&
-			 (raw[0] != 0xFF || raw[1] != 0xFF) &&
-			 (raw[0] != 0x00 || raw[1] != 0x00))
-			use_rev = 0;
-		else if (((rev[0] & 0x01) == 0) &&
-			 (rev[0] != 0xFF || rev[1] != 0xFF) &&
-			 (rev[0] != 0x00 || rev[1] != 0x00))
-			use_rev = 1;
-		else {
-			/* Fallback: generate a link-local address */
-			rev[0] = 0x02;
-			rev[1] = 0x00;
-			rev[2] = 0x00;
-			rev[3] = 0x00;
-			rev[4] = 0x00;
-			rev[5] = sc->slot;
-			use_rev = 1;
-		}
-		if (use_rev) {
-			bcopy(rev, prom_addr, 6);
-		} else {
-			bcopy(raw, prom_addr, 6);
-		}
-		bcopy(prom_addr, sc->dn_addr, 6);
-
-		/*
-		 * NOTE: no localetheraddr() here.  That 4.3BSD routine is
-		 * a userland /etc/ethers name-lookup utility; calling it
-		 * from the kernel does vnode I/O from a hardware init path
-		 * and is a prime suspect for the panic: vn_rele seen on
-		 * boot after the memreg_alloc change.
-		 */
+		bcopy(sc->base + DN_MAC_ROM_OFFSET, sc->dn_addr, 6);
 
 		/*
 		 * Load the CAM through the CAM Descriptor Area (CDA) and
@@ -655,6 +571,7 @@ dn_init_card(sc)
 			 * as Linux macsonic writes CAM descriptors
 			 * (CAP0 = addr1<<8|addr0, CAP1 = addr3<<8|addr2,
 			 *  CAP2 = addr5<<8|addr4). */
+		    bcopy(sc->dn_addr, prom_addr, 6);
 			cda[3] = (prom_addr[1] << 8) | prom_addr[0];
 			cda[5] = (prom_addr[3] << 8) | prom_addr[2];
 			cda[7] = (prom_addr[5] << 8) | prom_addr[4];
@@ -670,7 +587,7 @@ dn_init_card(sc)
 				      CR_LCAM))
 					break;
 			}
-			printf("dn%d: LCAM %s (CR=0x%04x)\n", sc->unit,
+			printf("dn%d: LCAM %s (CR=0x%x)\n", sc->unit,
 			       (i < 1000000) ? "ok" : "TIMEOUT",
 			       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
 		}
@@ -684,7 +601,7 @@ dn_init_card(sc)
 		if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) & CR_RRRA))
 			break;
 	}
-	printf("dn%d: RRRA %s (CR=0x%04x)\n", sc->unit,
+	printf("dn%d: RRRA %s (CR=0x%x)\n", sc->unit,
 	       (i < 1000000) ? "ok" : "TIMEOUT",
 	       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
 
@@ -711,10 +628,8 @@ dn_init_card(sc)
 	/* Step 8: Enable receiver and start the timer */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RXEN | CR_STR);
 
-	/* Diagnostic: a fresh build must show RWP != RRP (and RWP != RSA).
-	 * The old stalled build programmed RWP == RRP == RSA, so RRP==RWP
-	 * here means the running kernel is stale, not the source. */
-	printf("dn%d: ring RSA=0x%04x REA=0x%04x RRP=0x%04x RWP=0x%04x\n",
+	/* Diagnostic: a fresh build must show RWP != RRP (and RWP != RSA). */
+	printf("dn%d: ring RSA=0x%x REA=0x%x RRP=0x%x RWP=0x%x\n",
 	       sc->unit,
 	       DN_READ_REG(sc->sonic, SONIC_REG_RSA),
 	       DN_READ_REG(sc->sonic, SONIC_REG_REA),
