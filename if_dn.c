@@ -657,6 +657,7 @@ dn_output(ifp, m0, dst)
 	struct in_addr idst;
 	register struct dn_softc *sc = &dn_softc[ifp->if_unit];
 	register struct mbuf *m = m0;
+	struct mbuf *n;
 	struct mbuf *mcopy = NULL;
 	register struct ether_header *header;
 	int usetrailers;
@@ -705,14 +706,15 @@ dn_output(ifp, m0, dst)
 
 	if (m->m_off > MMAXOFF ||
 	    MMINOFF + sizeof(struct ether_header) > m->m_off) {
-		m = m_get(M_DONTWAIT, MT_HEADER);
-		if (m == 0) {
+		n = m_get(M_DONTWAIT, MT_HEADER);
+		if (n == 0) {
 			error = ENOBUFS;
-			goto bad;
+			goto bad;	/* m still == m0, freed below */
 		}
-		m->m_next = m0;
-		m->m_off = MMINOFF;
-		m->m_len = sizeof(struct ether_header);
+		n->m_next = m0;
+		n->m_off = MMINOFF;
+		n->m_len = sizeof(struct ether_header);
+		m = n;
 	} else {
 		m->m_off -= sizeof(struct ether_header);
 		m->m_len += sizeof(struct ether_header);
@@ -739,7 +741,10 @@ gotheader:
 	return (mcopy ? looutput(&loif, mcopy, dst) : 0);
 
 bad:
-	m_freem(m0);
+	/* m is always the chain head here: m0 when no separate header mbuf
+	 * was needed (or m_get failed), otherwise the prepended header mbuf
+	 * whose m_next is m0.  Freeing m therefore releases both. */
+	m_freem(m);
 	if (mcopy) m_freem(mcopy);
 	return error;
 }
@@ -1176,11 +1181,29 @@ dn_rx_copy(sc)
 	if ((rda[DN_RD_STATUS] & RCR_PRX) == 0)
 		return NULL;
 
-	/* Byte count reported by the SONIC-T (excludes FCS) */
+	/*
+	 * Byte count reported by the SONIC-T.  Despite the datasheet
+	 * wording, the DP83934 INCLUDES the trailing 4-byte FCS in this
+	 * count: a maximum-size 1514-byte Ethernet frame reports 1518.
+	 * (Confirmed on this card: a 1468-byte ping payload reports a
+	 * length that just fits, while 1469 trips a strict <=1514 limit.)
+	 * Strip the FCS so len is the true frame length handed upward.
+	 */
 	len = rda[DN_RD_PKTLEN];
 
-	if (len < 12 || len > ETHERMTU + sizeof(struct ether_header))
+	if (len < sizeof(struct ether_header) + 4 ||
+	    len > ETHERMTU + sizeof(struct ether_header) + 4) {
+		static int dn_badlen_printed;
+
+		if (dn_badlen_printed < 4) {
+			printf("dn%d: rx length %u out of range "
+			       "(status 0x%04X)\n",
+			       sc->unit, (unsigned)len, rda[DN_RD_STATUS]);
+			dn_badlen_printed++;
+		}
 		return NULL;
+	}
+	len -= 4;			/* drop the FCS */
 
 	/* Locate the buffer (convert physical address to virtual) */
 	{
