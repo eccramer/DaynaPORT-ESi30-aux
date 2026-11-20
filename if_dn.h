@@ -1,3 +1,6 @@
+#ifndef DN_IF_DN_H
+#define DN_IF_DN_H
+
 #include <sys/types.h>
 #include <netinet/if_ether.h>
 
@@ -22,8 +25,15 @@
  * base + reg*4 and use the low halfword, where the 16-bit register
  * value lives (upper halfword is tri-stated / floating).
  */
+#ifdef DN_TEST
+/* Host tests cannot map the real 0xF0000000 PDS window; the simulator
+ * supplies an opaque token that only the register/MAC seams interpret. */
+extern unsigned char *dn_test_slot_base(int);
+#define DN_SLOT_BASE(slot)     dn_test_slot_base(slot)
+#else
 #define DN_SLOT_BASE(slot)     ((unsigned char *)				\
 				(0xf0000000 + ((slot) << 24)))
+#endif
 
 #define DN_SONIC_BASE         0x800
 
@@ -43,6 +53,33 @@
 #define DN_REG_ADDR(base, reg)						\
 	((volatile unsigned long *)((base) + (DN_REGISTER_STRIDE * (reg))))
 
+/*
+ * Test seams.  Production builds use the real MMIO macros below; the
+ * host simulator build routes every register/MAC access through
+ * functions that model the SONIC instead of touching a mapped window.
+ * The production definitions are intentionally left byte-for-byte
+ * unchanged.
+ */
+#ifdef DN_TEST
+extern unsigned short dn_test_read_reg(void *, int);
+extern void dn_test_write_reg(void *, int, unsigned short);
+extern void dn_test_read_mac(void *, unsigned char *);
+extern int dn_test_poll_limit;
+
+/* Read a SONIC register (32-bit access, low halfword) */
+#define DN_READ_REG(base, reg)						\
+	dn_test_read_reg((base), (reg))
+
+/* Write a SONIC register (32-bit access, value in low halfword) */
+#define DN_WRITE_REG(base, reg, val)					\
+	dn_test_write_reg((base), (reg), (unsigned short)(val))
+
+/* Read the six-byte burned-in MAC address from the card PROM. */
+#define DN_READ_MAC(base, dst)						\
+	dn_test_read_mac((base), (dst))
+
+#define DN_POLL_LIMIT dn_test_poll_limit
+#else
 /* Read a SONIC register (32-bit access, low halfword) */
 #define DN_READ_REG(base, reg)						\
 	((unsigned short)((*(DN_REG_ADDR((base), (reg)))) & 0xFFFF))
@@ -50,6 +87,13 @@
 /* Write a SONIC register (32-bit access, value in low halfword) */
 #define DN_WRITE_REG(base, reg, val)					\
 	(*(DN_REG_ADDR((base), (reg))) = ((unsigned long)(val) & 0xFFFF))
+
+/* Read the six-byte burned-in MAC address from the card PROM. */
+#define DN_READ_MAC(base, dst)						\
+	bcopy((base) + DN_MAC_ROM_OFFSET, (dst), 6)
+
+#define DN_POLL_LIMIT 1000000
+#endif
 
 /* Maximum number of cards supported (one per PDS slot) */
 #define N_DN   3
@@ -201,3 +245,20 @@ int ren_output(struct mbuf *, struct socket *);
 void dn_start(int);
 void dnint(struct args *);
 int dn_reset(int, int);
+
+#ifdef DN_TEST
+/*
+ * L2 tests call these directly.  The production build compiles them as
+ * static (without DEBUG) or leaves them file-local, so exposing the
+ * prototypes is only meaningful for the simulator build.
+ */
+void dn_init_card(struct dn_softc *);
+void dn_update_multicast(struct dn_softc *);
+int dn_multicast_hash(unsigned char *);
+int dn_tx_copy(struct dn_softc *, struct mbuf *, unsigned char *);
+struct mbuf *dn_rx_copy(struct dn_softc *);
+void dn_rpkt(struct dn_softc *);
+int dn_tx_pump(struct dn_softc *);
+#endif
+
+#endif /* DN_IF_DN_H */

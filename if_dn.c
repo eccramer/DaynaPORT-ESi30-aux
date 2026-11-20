@@ -151,21 +151,6 @@ INTERNAL int  dn_tx_copy(struct dn_softc *, struct mbuf *, unsigned char *);
 INTERNAL struct mbuf *dn_rx_copy(struct dn_softc *);
 INTERNAL void dn_rpkt(struct dn_softc *);
 
-/* Reverse the bit order of one byte (Dayna PROM stores MACs this way). */
-static unsigned char
-dn_bit_reverse_byte(c)
-	unsigned char c;
-{
-	unsigned char r = 0;
-	int b;
-
-	for (b = 0; b < 8; b++) {
-		r <<= 1;
-		r |= (c >> b) & 1;
-	}
-	return r;
-}
-
 /***********************************************************************
  * Probe
  ***********************************************************************/
@@ -176,7 +161,6 @@ dn_probe(ui)
 	struct dn_softc *sc = &dn_softc[ui->ui_unit];
 	unsigned char *slot_base, *sonic_base;
 	unsigned short rev;
-	int i;
 
     /* Check if we have any E/Si30 cards installed, if not, bail */
 	if (ui->ui_unit >= dncnt || ui->ui_unit >= N_DN)
@@ -543,9 +527,10 @@ dn_init_card(sc)
 	{
 		/*
 		 * Read the burned-in MAC from the Dayna MAC PROM at
-		 * slot_base + DN_MAC_ROM_OFFSET (0xFFE004)
+		 * slot_base + DN_MAC_ROM_OFFSET (0xFFE004).  Under DN_TEST
+		 * the simulator supplies it; production uses bcopy().
 		 */
-		bcopy(sc->base + DN_MAC_ROM_OFFSET, sc->dn_addr, 6);
+		DN_READ_MAC(sc->base, sc->dn_addr);
 
 		/*
 		 * Load the CAM through the CAM Descriptor Area (CDA) and
@@ -582,13 +567,13 @@ dn_init_card(sc)
 				     cda_phys & 0xFFFF);
 			DN_WRITE_REG(sc->sonic, SONIC_REG_CDC, DN_NUM_CAM);
 			DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_LCAM);
-			for (i = 0; i < 1000000; i++) {
+			for (i = 0; i < DN_POLL_LIMIT; i++) {
 				if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) &
 				      CR_LCAM))
 					break;
 			}
 			printf("dn%d: LCAM %s (CR=0x%x)\n", sc->unit,
-			       (i < 1000000) ? "ok" : "TIMEOUT",
+			       (i < DN_POLL_LIMIT) ? "ok" : "TIMEOUT",
 			       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
 		}
 	}
@@ -597,12 +582,12 @@ dn_init_card(sc)
 	 * Poll for completion with a bounded retry so a non-responding
 	 * card can never leave the kernel spinning forever. */
 	DN_WRITE_REG(sc->sonic, SONIC_REG_CR, CR_RRRA);
-	for (i = 0; i < 1000000; i++) {
+	for (i = 0; i < DN_POLL_LIMIT; i++) {
 		if (!(DN_READ_REG(sc->sonic, SONIC_REG_CR) & CR_RRRA))
 			break;
 	}
 	printf("dn%d: RRRA %s (CR=0x%x)\n", sc->unit,
-	       (i < 1000000) ? "ok" : "TIMEOUT",
+	       (i < DN_POLL_LIMIT) ? "ok" : "TIMEOUT",
 	       DN_READ_REG(sc->sonic, SONIC_REG_CR) & 0xFFFF);
 
 	/*
@@ -758,7 +743,7 @@ ren_output(m, so)
 	struct socket *so;
 {
 	struct rawcb *rp = sotorawcb(so);
-	struct ifaddr *ifa;
+	struct ifaddr *ifa = NULL;
 	struct ifnet *ifp;
 	int error;
 
@@ -779,7 +764,12 @@ ren_output(m, so)
 		inether.sin_family = AF_INET;
 		sin = (struct sockaddr_in *)&rp->rcb_laddr;
 		inether.sin_addr = sin->sin_addr;
-		if (inether.sin_addr.s_addr &&
+		/*
+		 * A zero local address does not identify an interface.  Never
+		 * call ifa_ifwithaddr() for it and never fall through with an
+		 * unassigned `ifa` -- that used to dereference stack garbage.
+		 */
+		if (inether.sin_addr.s_addr == 0 ||
 		    (ifa = ifa_ifwithaddr((struct sockaddr *)&inether)) == 0) {
 			error = EADDRNOTAVAIL;
 			goto bad;
@@ -792,6 +782,10 @@ ren_output(m, so)
 		goto bad;
 	}
 
+	if (ifa == NULL) {
+		error = EADDRNOTAVAIL;
+		goto bad;
+	}
 	ifp = ifa->ifa_ifp;
 	if (ifp)
 		return (*ifp->if_output)(ifp, m, &rp->rcb_laddr);
@@ -832,8 +826,15 @@ dn_start(unit)
 	if (len == 0)
 		return;
 
-	if (len < 60)
-		len = 60; /* Ethernet minimum frame size */
+	if (len < 60) {
+		/*
+		 * Ethernet minimum frame size.  TXBUF is reused for every
+		 * packet, so the bytes beyond a short frame must be cleared
+		 * or the previous packet's tail is transmitted as padding.
+		 */
+		bzero(sc->desc_base + DN_TXBUF_OFFSET + len, 60 - len);
+		len = 60;
+	}
 
 	/* Set up TDA entry for single-fragment transmission */
 	tda_entry_phys = sc->desc_base_phys + DN_TDA_OFFSET +
@@ -948,15 +949,26 @@ dnint(args)
 	struct args *args;
 {
 	int slot = args->a_dev;
-	int unit = dn_units[slot];
+	int unit;
 	struct dn_softc *sc;
 	unsigned short isr;
 
+	/*
+	 * a_dev is a NuBus slot number, not a unit number.  dn_units[] is
+	 * zero-initialised, so an unconfigured slot would otherwise alias
+	 * unit 0 and this interrupt would be serviced by the wrong card.
+	 * Reject out-of-range slots before indexing, and require the card's
+	 * own slot to match the one the interrupt came from.
+	 */
+	if (slot < 0 || slot >= (int)(sizeof(dn_units) / sizeof(dn_units[0])))
+		return;
+
+	unit = dn_units[slot];
 	if (unit < 0 || unit >= N_DN)
 		return;
 
 	sc = &dn_softc[unit];
-	if (sc->base == NULL || sc->sonic == NULL)
+	if (sc->base == NULL || sc->sonic == NULL || sc->slot != slot)
 		return;
 
 	/* Read interrupt status */
@@ -1134,7 +1146,8 @@ release:
 
 		rda[DN_RD_STATUS] = 0;				/* clear status */
 		rda[DN_RD_INUSE] = 1;			/* return to the SONIC */
-		rda[DN_RD_LINK] = next_rda_phys & 0xFFFF;	/* link to next */
+		rda[DN_RD_LINK] = (next_rda_phys & 0xFFFF) | 0x0001;
+							/* link to next + EOL here */
 
 		/*
 		 * Move the End-Of-List flag onto the descriptor the SONIC
@@ -1146,13 +1159,16 @@ release:
 		 * observed stall at Ipkts=8).  Linux macsonic chases EOL
 		 * with the read pointer the same way, so the SONIC never
 		 * actually reaches it.
+		 *
+		 * If the descriptor we just consumed is the one already
+		 * carrying EOL, keep the flag there: the link rewrite above
+		 * preserves it and there is no "old EOL" to clear.
 		 */
 		if (rx_entry != sc->eol_rx) {
 			unsigned short *old_eol =
 				(unsigned short *)(desc + DN_RDA_OFFSET +
 					(sc->eol_rx * DN_RD_SIZE));
 
-			rda[DN_RD_LINK] |= 0x0001;		/* EOL here */
 			old_eol[DN_RD_LINK] &= ~0x0001;		/* clear there */
 			sc->eol_rx = rx_entry;
 		}
