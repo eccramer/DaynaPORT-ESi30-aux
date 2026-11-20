@@ -80,13 +80,13 @@ tests/
   host/
     Makefile
     include/                 # A/UX kernel API shims
+      aux_compat.h           # structures, macros, constants
       sys/{types,errno,ioctl,mbuf,param,proc,protosw,reg,socket,
            socketvar,sysmacros,user}.h
       vaxuba/ubavar.h
       net/{if,netisr,raw_cb}.h
       netinet/{if_ether,in,in_systm,in_var,ip,ip_var}.h
     support/
-      aux_compat.h           # structures, macros, constants
       mbuf_mock.h/.c         # bounded allocator, leak/fault injection
       ifnet_mock.h/.c        # ifnet/ifaddr/queues, packet capture
       sonic_sim.h/.c         # register + DMA state machine
@@ -127,6 +127,14 @@ tests/
     hash_reference.py       # independent multicast-hash oracle
     parse_dnprobe.py        # turn dnprobe output into assertions
 ```
+
+L0, L1 and the active L2 SONIC simulation are implemented today: run
+`make -C tests/host` (see `tests/README.md` and
+`tests/host/include/README.md`).  L1 covers the multicast hash and multicast
+enable, plus TX/RX mbuf copying.  L2 covers `dn_init_card()`, `dn_start()`,
+`dnint()`, `dn_rpkt()`, descriptor rings and `ren_output()` using a shared
+simulator/fixture in `tests/host/support/`.  The suite is also runnable under
+ASan/UBSan with `make -C tests/host test-asan`.
 
 ### 4.2 Mock A/UX kernel surface
 
@@ -246,8 +254,8 @@ The production build must be unchanged. Proposed additions, all guarded by
 7. **Prototype cleanup**: add `dn_tx_pump()` to `if_dn.h` so tests can call
    it directly without an ad-hoc declaration.
 
-8. **Dead code**: `dn_bit_reverse_byte()` is currently defined but unused.
-   Either remove it or add it to the header and test it.
+8. **Dead code removed**: `dn_bit_reverse_byte()` was dropped.  It existed to
+   support other Dayna cards, but this driver only matches board ID 0x890.
 
 ### 4.5 Test runner
 
@@ -287,7 +295,6 @@ The IDs below are suggestions for test names. "Mock" means the L1/L2 harness.
 | `multicast_hash_vectors` | Hash the golden vectors in Appendix A. | Exact bucket values match. |
 | `multicast_hash_range` | Hash 10,000 random 6-byte addresses. | Result always `0..63`; deterministic across runs. |
 | `multicast_hash_collision` | Feed two addresses known to share a bucket. | Same result; used by refcount tests. |
-| `bit_reverse_all` | `dn_bit_reverse_byte(0..255)`. | Matches independent bit-reversal table. |
 | `descriptor_constants` | Compile-time/static assertions on all offsets and sizes. | No overlaps; `DN_DESC_SIZE < 0x10000`; CDA ends before the 64 KB limit. |
 | `descriptor_doc_consistency` | Compare `if_dn.h` sizes with `sonic_registers.h` comments/constants. | Flags the current `SIZEOF_SONIC_TD_32BIT 64` vs `DN_TD_SIZE 32` mismatch. |
 
@@ -359,7 +366,7 @@ Setup: a mock softc with a 64 KB-aligned descriptor arena; an RDA at
 | `ren_output_null_rp` | `sotorawcb` returns NULL. | `ENOPROTOOPT`; mbuf freed. |
 | `ren_output_wrong_family` | non-`AF_ETHERLINK`. | `EPROTOTYPE`; mbuf freed. |
 | `ren_output_no_laddr` | `RAW_LADDR` clear. | `EADDRNOTAVAIL`; mbuf freed. |
-| `ren_output_zero_addr` | `sin_addr == 0`. | No `ifa_ifwithaddr` call; **assert no use of uninitialized `ifa`** (current code appears to leave `ifa` uninitialized in this path). |
+| `ren_output_zero_addr` | `sin_addr == 0`. | `EADDRNOTAVAIL`; no `ifa_ifwithaddr` call, no `if_output` call, mbuf freed. |
 | `ren_output_addr_unavailable` | nonzero addr, `ifa_ifwithaddr` returns 0. | `EADDRNOTAVAIL`; mbuf freed. |
 | `ren_output_dispatch` | valid ifa. | Calls `ifp->if_output(ifp, m, &rp->rcb_laddr)`. |
 
@@ -486,7 +493,13 @@ bug in it can send the debugging effort in the wrong direction.
 
 ## 6. Regression suite for known defects
 
-Each entry should become a named test so the fix cannot silently regress.
+Each entry is a named test so the fix cannot silently regress.  All four
+defects found while building the host suites are now fixed in `if_dn.c` and
+covered by ordinary assertions; reintroducing any one of them fails the
+default `make -C tests/host` run.  The regression tests are
+`test_short_frame_padding` / `test_short_frame_after_long_frame`,
+`test_zero_addr` / `test_zero_addr_after_dispatch`, `test_unset_slot` /
+`test_out_of_range_slot`, and `test_rx_eol_same_entry`.
 
 | Historical issue | Regression test |
 |---|---|
@@ -506,28 +519,30 @@ Each entry should become a named test so the fix cannot silently regress.
 | CAM octet order | `initcard_cda_mac`. |
 | 64 KB ring alignment / VA-to-PA mapping | `init_*` tests. |
 | Probe accepted wrong silicon | `probe_wrong_rev`. |
-| Short-frame padding leaks stale TX bytes | `start_min_frame_padding` (expected to fail until fixed). |
-| `ren_output` uninitialized `ifa` when address is zero | `ren_output_zero_addr` (expected to fail until fixed). |
+| Short-frame padding leaks stale TX bytes | `test_short_frame_padding`, `test_short_frame_after_long_frame` (fixed). |
+| `ren_output` uninitialized `ifa` when address is zero | `test_zero_addr`, `test_zero_addr_after_dispatch` (fixed). |
+| `dnint()` accepts an unconfigured/out-of-range NuBus slot | `test_unset_slot`, `test_out_of_range_slot` (fixed). |
+| `dn_rpkt()` drops the ring's only EOL when consuming that entry | `test_rx_eol_same_entry` (fixed). |
 
-### Defects spotted while writing this plan
+### Historical defects found while writing this plan
 
-These are not test failures yet; they are candidates for tests that should be
-written first and then fixed:
+All five items below were identified during test development. Items 1, 2, 4
+and 5 were reproduced by failing tests and then fixed in the driver; item 3
+remains a documentation mismatch reported by the L0 layout check:
 
-1. `dn_start()` raises a short frame's length to 60 without zeroing the
-   remainder of `DN_TXBUF_OFFSET`, so bytes from the previous frame can be
-   transmitted as padding. See `start_min_frame_padding`.
-2. `ren_output()` leaves `ifa` uninitialized when the raw socket's local
-   address is `0`, then dereferences it. See `ren_output_zero_addr`.
+1. `dn_start()` raised a short frame's length to 60 without zeroing the
+   remainder of `DN_TXBUF_OFFSET`. It now clears the padding tail.
+2. `ren_output()` left `ifa` uninitialized when the raw socket's local address
+   was `0`, then dereferenced it. It now rejects a zero address before any
+   lookup and before touching `ifa`.
 3. `sonic_registers.h` documents/defines 32-bit TDA/RDA/RRA sizes that do not
    match the `DN_TD_SIZE`/`DN_RD_SIZE`/`DN_RR_SIZE` values actually used by
-   `if_dn.h`. A consistency test will prevent further drift.
-4. `dnint()` indexes `dn_units[args->a_dev]` before validating the slot, and an
-   unset `dn_units[]` entry is `0` rather than an invalid value. Add bounds
-   checks and/or initialize the table to `-1`; test both cases.
-5. The `eol_rx == rx_entry` branch in `dn_rpkt()` clears the old EOL without
-   re-adding one. Normal sequencing appears to avoid this branch, but it is
-   worth a targeted invariant test and a comment or defensive fix.
+   `if_dn.h`. The L0 layout check prints a non-fatal note about this.
+4. `dnint()` indexed `dn_units[args->a_dev]` without validating the slot, so an
+   unset entry aliased unit 0. It now range-checks the slot and requires the
+   device's own slot to match before servicing the interrupt.
+5. The `eol_rx == rx_entry` branch in `dn_rpkt()` cleared the old EOL without
+   re-adding one. The link rewrite now preserves EOL on the recycled entry.
 
 ---
 
@@ -776,20 +791,24 @@ Compare `dn_multicast_hash` against an independent implementation in Python
 
 ### Phase 0 — Foundation (fastest path to value)
 
-- Create `tests/host/include` shims and `aux_compat.h`.
-- Add the mock mbuf pool, ifnet/queue, and test runner.
-- Add `DN_TEST` seams for register access, slot base, and poll limits.
-- Implement L1 tests for hash, bit-reverse, mbuf copy, descriptors, output,
-  ioctl, probe/attach/reset, tx pump.
+- Create `tests/host/include` shims and `aux_compat.h`. *(done)*
+- Add the mock mbuf pool, ifnet/queue, and test runner. *(mbuf pool and
+  assertion helpers done; ifnet/queue capture pending)*
+- Add `DN_TEST` seams for register access, slot base, MAC PROM reads and poll
+  limits. *(done)*
+- Implement L1 tests for hash, mbuf copy, descriptors, output, ioctl,
+  probe/attach/reset, tx pump. *(hash, multicast enable, mbuf copy and
+  `ren_output` done; the rest pending)*
 - Add CI workflow for L1 and the build.
 - **Exit:** `make -C tests/host test` passes on Linux and macOS.
 
 ### Phase 1 — SONIC simulation
 
-- Implement `sonic_sim` (passive then active).
-- Add `dn_init_card`, `dn_start`, `dnint`, `dn_rpkt`, ring-invariant tests.
-- Add the known-regression suite.
-- Add fault injection and mbuf-balance assertions.
+- Implement `sonic_sim` (active model). *(done)*
+- Add `dn_init_card`, `dn_start`, `dnint`, `dn_rpkt`, ring-invariant tests. *(done)*
+- Add the known-regression suite. *(four defects fixed and covered by normal
+  assertions; remaining L1/L2 output/ioctl cases pending)*
+- Add fault injection and mbuf-balance assertions. *(done in support mocks)*
 - **Exit:** L2 suite passes; all section 6 regressions covered.
 
 ### Phase 2 — A/UX portability + L4
